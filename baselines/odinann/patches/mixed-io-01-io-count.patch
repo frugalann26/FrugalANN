@@ -1,0 +1,545 @@
+--- a/include/aligned_file_reader.h
++++ b/include/aligned_file_reader.h
+@@ -98,3 +98,6 @@
+   virtual void deregister_thread() = 0;
+   virtual void deregister_all_threads() = 0;
+ };
++#ifdef PIPEANN_IO_COUNT
++#include "utils/io_count.h"
++#endif
+--- a/include/ssd_index.h
++++ b/include/ssd_index.h
+@@ -248,7 +248,7 @@
+       std::vector<IORequest> writes;
+       std::vector<uint64_t> pages_to_unlock;
+       std::vector<uint64_t> pages_to_deref;
+-      bool terminate = false;
++      bool terminate = false; PIPEANN_IOC_TASK_FIELD;
+     };
+ 
+     using PageArr = std::vector<uint32_t>;
+--- /dev/null
++++ b/include/utils/io_count.h
+@@ -0,0 +1,395 @@
++#pragma once
++#ifndef USE_URING
++#error "PIPEANN_IO_COUNT counts the io_uring engine (IO_ENGINE=uring)"
++#endif
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <mutex>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "ssd_index_defs.h"
++
++namespace pipeann {
++  namespace ioc {
++    enum Origin : uint8_t { Other, Insert, Query, kOrigins };
++    enum Dir : uint8_t { Read, Write, kDirs };
++    enum Field : uint8_t {
++      REQUESTS,
++      SUBMIT_BYTES,
++      DONE,
++      BYTES,
++      SHORT,
++      FAILED,
++      RETRIES,
++      VEC_REQUESTS,
++      VEC_BYTES,
++      HITS,
++      kFields
++    };
++    inline const char *const kOriginName[kOrigins] = {"other", "insert", "query"};
++    inline const char *const kDirName[kDirs] = {"read", "write"};
++    inline const char *const kFieldName[kFields] = {"requests", "submit_bytes", "done",         "bytes",     "short",
++                                                    "failed",   "retries",      "vec_requests", "vec_bytes", "hits"};
++    enum Kind : uint8_t { ASYNC_SUBMIT, ASYNC_DONE, SYNC_SUBMIT, SYNC_DONE, VEC_READ, HIT };
++    inline const char *const kKindName[] = {"async_submit", "async_done", "sync_submit",
++                                            "sync_done",    "vec_read",   "hit"};
++
++    struct Rec {
++      uint64_t ns, offset, len;
++      int64_t res;
++      int32_t fd;
++      uint8_t origin, dir, kind, vec, bg;
++    };
++
++    struct Block {
++      std::atomic<uint64_t> v[kOrigins][kDirs][kFields];
++      std::vector<Rec> trace;
++      uint32_t thread = 0;
++      bool tracing = false;
++    };
++
++    struct Registry {
++      std::mutex mu;
++      std::vector<Block *> blocks;
++      std::atomic<int> vec_fd{-1};
++      std::atomic<uint64_t> tasks_in{0}, tasks_out{0};
++      const char *trace = std::getenv("FRUGALANN_IOC_TRACE");
++    };
++    inline Registry &reg() {
++      static Registry r;
++      return r;
++    }
++
++    struct Tls {
++      Block *blk = nullptr;
++      uint8_t origin = Other, bg = 0;
++    };
++    inline Tls &tls() {
++      thread_local Tls t;
++      return t;
++    }
++
++    inline Block &block() {
++      Tls &t = tls();
++      if (__builtin_expect(t.blk == nullptr, 0)) {
++        Block *b = new Block();
++        Registry &r = reg();
++        b->tracing = r.trace != nullptr && *r.trace != 0;
++        std::lock_guard<std::mutex> lk(r.mu);
++        b->thread = uint32_t(r.blocks.size());
++        r.blocks.push_back(b);
++        t.blk = b;
++      }
++      return *t.blk;
++    }
++
++    inline void add(Block &b, uint8_t o, uint8_t d, uint8_t f, uint64_t x) {
++      std::atomic<uint64_t> &c = b.v[o][d][f];
++      c.store(c.load(std::memory_order_relaxed) + x, std::memory_order_relaxed);
++    }
++
++    inline void note(Block &b, Kind k, uint8_t d, int fd, bool vec, uint64_t off, uint64_t len, int64_t res) {
++      if (__builtin_expect(!b.tracing, 1))
++        return;
++      const uint64_t ns = uint64_t(
++          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
++              .count());
++      b.trace.push_back(Rec{ns, off, len, res, int32_t(fd), tls().origin, d, uint8_t(k), uint8_t(vec), tls().bg});
++    }
++
++    inline uint8_t current() {
++      return tls().origin;
++    }
++    inline bool is_vec(int fd) {
++      return fd >= 0 && fd == reg().vec_fd.load(std::memory_order_relaxed);
++    }
++
++    class Scope {
++     public:
++      explicit Scope(uint8_t o) : prev_(tls().origin) {
++        tls().origin = o;
++      }
++      ~Scope() {
++        tls().origin = prev_;
++      }
++      Scope(const Scope &) = delete;
++      Scope &operator=(const Scope &) = delete;
++
++     private:
++      uint8_t prev_;
++    };
++
++    class TaskScope {
++     public:
++      explicit TaskScope(uint8_t o) : prev_(tls().origin), prev_bg_(tls().bg) {
++        tls().origin = o;
++        tls().bg = 1;
++      }
++      ~TaskScope() {
++        tls().origin = prev_;
++        tls().bg = prev_bg_;
++      }
++      TaskScope(const TaskScope &) = delete;
++      TaskScope &operator=(const TaskScope &) = delete;
++
++     private:
++      uint8_t prev_, prev_bg_;
++    };
++
++    inline void task_in() {
++      reg().tasks_in.fetch_add(1, std::memory_order_relaxed);
++    }
++    inline void task_out() {
++      reg().tasks_out.fetch_add(1, std::memory_order_release);
++    }
++    inline uint64_t pending() {
++      const uint64_t out = reg().tasks_out.load(std::memory_order_acquire);
++      return reg().tasks_in.load(std::memory_order_acquire) - out;
++    }
++    inline void drain() {
++      while (pending() != 0)
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++
++    inline void sent(int fd, const IORequest &r, bool write) {
++      Block &b = block();
++      const uint8_t o = tls().origin, d = write ? Write : Read;
++      add(b, o, d, REQUESTS, 1);
++      add(b, o, d, SUBMIT_BYTES, r.len);
++      note(b, ASYNC_SUBMIT, d, fd, false, r.offset, r.len, 0);
++    }
++
++    inline void recv(int fd, const IORequest &r, int res) {
++      Block &b = block();
++      const uint8_t o = tls().origin;
++      if (res < 0) {
++        add(b, o, Read, FAILED, 1);
++      } else {
++        add(b, o, Read, DONE, 1);
++        add(b, o, Read, BYTES, uint64_t(res));
++        if (uint64_t(res) < r.len)
++          add(b, o, Read, SHORT, 1);
++      }
++      note(b, ASYNC_DONE, Read, fd, false, r.offset, r.len, res);
++    }
++
++    inline void hit(int fd, const IORequest &r) {
++      Block &b = block();
++      add(b, tls().origin, Read, HITS, 1);
++      note(b, HIT, Read, fd, is_vec(fd), r.offset, r.len, int64_t(r.len));
++    }
++
++    class Batch {
++     public:
++      Batch(int fd, const std::vector<IORequest> &reqs, bool write, uint32_t attempt)
++          : b_(block()), fd_(fd), o_(tls().origin), d_(write ? Write : Read), vec_(is_vec(fd)), n_(reqs.size()) {
++        for (const IORequest &r : reqs) {
++          submit_ += r.len;
++          note(b_, SYNC_SUBMIT, d_, fd_, vec_, r.offset, r.len, 0);
++        }
++        if (attempt != 0)
++          add(b_, o_, d_, RETRIES, 1);
++      }
++      void cqe(int res) {
++        if (res < 0) {
++          ++failed_;
++        } else {
++          ++done_;
++          bytes_ += uint64_t(res);
++        }
++        note(b_, SYNC_DONE, d_, fd_, vec_, 0, 0, res);
++      }
++      ~Batch() {
++        add(b_, o_, d_, REQUESTS, n_);
++        add(b_, o_, d_, SUBMIT_BYTES, submit_);
++        add(b_, o_, d_, DONE, done_);
++        add(b_, o_, d_, BYTES, bytes_);
++        add(b_, o_, d_, FAILED, failed_);
++        if (failed_ == 0 && done_ == n_ && bytes_ < submit_)
++          add(b_, o_, d_, SHORT, 1);
++        if (vec_) {
++          add(b_, o_, d_, VEC_REQUESTS, n_);
++          add(b_, o_, d_, VEC_BYTES, bytes_);
++        }
++      }
++      Batch(const Batch &) = delete;
++      Batch &operator=(const Batch &) = delete;
++
++     private:
++      Block &b_;
++      int fd_;
++      uint8_t o_, d_;
++      bool vec_;
++      uint64_t n_, submit_ = 0, done_ = 0, bytes_ = 0, failed_ = 0;
++    };
++
++    struct Snap {
++      uint64_t v[kOrigins][kDirs][kFields] = {};
++      uint64_t tasks_in = 0, tasks_out = 0;
++    };
++
++    inline Snap snapshot() {
++      Snap s;
++      Registry &r = reg();
++      s.tasks_out = r.tasks_out.load(std::memory_order_acquire);
++      s.tasks_in = r.tasks_in.load(std::memory_order_acquire);
++      std::lock_guard<std::mutex> lk(r.mu);
++      for (const Block *b : r.blocks)
++        for (int o = 0; o < kOrigins; ++o)
++          for (int d = 0; d < kDirs; ++d)
++            for (int f = 0; f < kFields; ++f)
++              s.v[o][d][f] += b->v[o][d][f].load(std::memory_order_relaxed);
++      return s;
++    }
++
++    inline Snap minus(const Snap &a, const Snap &b) {
++      Snap s;
++      for (int o = 0; o < kOrigins; ++o)
++        for (int d = 0; d < kDirs; ++d)
++          for (int f = 0; f < kFields; ++f)
++            s.v[o][d][f] = a.v[o][d][f] - b.v[o][d][f];
++      s.tasks_in = a.tasks_in - b.tasks_in;
++      s.tasks_out = a.tasks_out - b.tasks_out;
++      return s;
++    }
++
++    inline void plus(Snap &a, const Snap &b) {
++      for (int o = 0; o < kOrigins; ++o)
++        for (int d = 0; d < kDirs; ++d)
++          for (int f = 0; f < kFields; ++f)
++            a.v[o][d][f] += b.v[o][d][f];
++      a.tasks_in += b.tasks_in;
++      a.tasks_out += b.tasks_out;
++    }
++
++    template<typename Fn>
++    inline void each(Fn fn) {
++      for (uint8_t o : {Insert, Query, Other})
++        for (uint8_t d = 0; d < kDirs; ++d)
++          for (uint8_t f = 0; f < kFields; ++f)
++            if (d == Read || f != HITS)
++              fn(o, d, f);
++    }
++
++    inline std::string name(uint8_t o, uint8_t d, uint8_t f) {
++      return std::string(kOriginName[o]) + '_' + kDirName[d] + '_' + kFieldName[f];
++    }
++
++    class Log {
++     public:
++      explicit Log(const std::string &dir) : dir_(dir) {
++        std::filesystem::create_directories(dir);
++        tsv_.open(dir + "/io.tsv");
++        tsv_ << "phase\tindex";
++        each([&](uint8_t o, uint8_t d, uint8_t f) { tsv_ << '\t' << name(o, d, f); });
++        tsv_ << "\tbg_tasks_in\tbg_tasks_out\tbg_pending\n";
++        tsv_.flush();
++      }
++      Log(const Log &) = delete;
++      Log &operator=(const Log &) = delete;
++
++      void row(const char *phase, uint64_t index, const Snap &open) {
++        const Snap now = snapshot(), d = minus(now, open);
++        plus(sums_[phase], d);
++        ++rows_[phase];
++        tsv_ << phase << '\t' << index;
++        each([&](uint8_t o, uint8_t dir, uint8_t f) { tsv_ << '\t' << d.v[o][dir][f]; });
++        tsv_ << '\t' << d.tasks_in << '\t' << d.tasks_out << '\t' << (now.tasks_in - now.tasks_out) << '\n';
++        tsv_.flush();
++        pending_rows_ += now.tasks_in != now.tasks_out;
++      }
++
++      std::string close() {
++        const Snap total = snapshot();
++        std::ostringstream s;
++        s << "{\"rows\":{";
++        bool first = true;
++        for (const auto &kv : rows_) {
++          s << (first ? "" : ",") << '"' << kv.first << "\":" << kv.second;
++          first = false;
++        }
++        s << "},\"pending_rows\":" << pending_rows_;
++        for (const auto &kv : sums_)
++          s << ",\"" << kv.first << "\":" << json(kv.second);
++        s << ",\"total\":" << json(total);
++        const char *trace = reg().trace;
++        if (trace != nullptr && *trace != 0) {
++          s << ",\"trace\":\"" << trace << "\",\"trace_records\":" << dump(trace);
++        } else {
++          s << ",\"trace\":null";
++        }
++        s << "}";
++        std::ofstream(dir_ + "/io.json") << s.str() << "\n";
++        return s.str();
++      }
++
++     private:
++      static std::string json(const Snap &x) {
++        std::ostringstream s;
++        s << '{';
++        bool first = true;
++        each([&](uint8_t o, uint8_t d, uint8_t f) {
++          s << (first ? "" : ",") << '"' << name(o, d, f) << "\":" << x.v[o][d][f];
++          first = false;
++        });
++        s << ",\"bg_tasks_in\":" << x.tasks_in << ",\"bg_tasks_out\":" << x.tasks_out << '}';
++        return s.str();
++      }
++      static uint64_t dump(const char *path) {
++        std::ofstream t(path);
++        t << "thread\tbg\torigin\tdir\tkind\tvec\tfd\toffset\tlen\tres\tns\n";
++        uint64_t n = 0;
++        Registry &r = reg();
++        std::lock_guard<std::mutex> lk(r.mu);
++        for (const Block *b : r.blocks)
++          for (const Rec &x : b->trace) {
++            t << b->thread << '\t' << int(x.bg) << '\t' << kOriginName[x.origin] << '\t' << kDirName[x.dir] << '\t'
++              << kKindName[x.kind] << '\t' << int(x.vec) << '\t' << x.fd << '\t' << x.offset << '\t' << x.len << '\t'
++              << x.res << '\t' << x.ns << '\n';
++            ++n;
++          }
++        return n;
++      }
++
++      std::string dir_;
++      std::ofstream tsv_;
++      std::map<std::string, Snap> sums_;
++      std::map<std::string, uint64_t> rows_;
++      uint64_t pending_rows_ = 0;
++    };
++  }  // namespace ioc
++}  // namespace pipeann
++
++#define PIPEANN_IOC_SCOPE(origin) ::pipeann::ioc::Scope ioc_scope_(::pipeann::ioc::origin)
++#define PIPEANN_IOC_TASK_FIELD uint8_t ioc_origin = 0
++#define PIPEANN_IOC_TASK(task)                  \
++  task->ioc_origin = ::pipeann::ioc::current(); \
++  ::pipeann::ioc::task_in()
++#define PIPEANN_IOC_TASK_SCOPE(task) ::pipeann::ioc::TaskScope ioc_task_(task->ioc_origin)
++#define PIPEANN_IOC_TASK_DONE() ::pipeann::ioc::task_out()
++#define PIPEANN_IOC_TRY uint32_t ioc_try_ = 0
++#define PIPEANN_IOC_BATCH(fd, reqs, write) ::pipeann::ioc::Batch ioc_batch_(fd, reqs, write, ioc_try_++)
++#define PIPEANN_IOC_CQE(res) ioc_batch_.cqe(res)
++#define PIPEANN_IOC_SEND(fd, req, write) ::pipeann::ioc::sent(fd, req, write)
++#define PIPEANN_IOC_SENDV(fd, reqs, write) \
++  for (const IORequest &ioc_r_ : reqs)     \
++    ::pipeann::ioc::sent(fd, ioc_r_, write)
++#define PIPEANN_IOC_RECV(fd, req, res) ::pipeann::ioc::recv(fd, req, res)
++#define PIPEANN_IOC_HIT(fd, req) ::pipeann::ioc::hit(fd, req)
++#define PIPEANN_IOC_LOG(log, dir) ::pipeann::ioc::Log log(dir)
++#define PIPEANN_IOC_OPEN(snap) const ::pipeann::ioc::Snap snap = ::pipeann::ioc::snapshot()
++#define PIPEANN_IOC_ROW(log, phase, index, snap) log.row(phase, index, snap)
++#define PIPEANN_IOC_ROW_IF(cond, log, phase, index, snap) \
++  if (cond)                                               \
++    log.row(phase, index, snap)
++#define PIPEANN_IOC_DRAIN() ::pipeann::ioc::drain()
++#define PIPEANN_IOC_CLOSE(log) log.close()
+--- a/src/search/beam_search.cpp
++++ b/src/search/beam_search.cpp
+@@ -198,7 +198,7 @@
+   size_t SSDIndex<T, TagT>::beam_search(const T *query, const uint64_t k_search, const uint32_t mem_L,
+                                         const uint64_t l_search, TagT *res_tags, float *distances,
+                                         const uint64_t beam_width, QueryStats *stats) {
+-    std::shared_lock lk(merge_lock);
++    std::shared_lock lk(merge_lock); PIPEANN_IOC_SCOPE(Query);
+     std::vector<Neighbor> expanded_nodes_info;
+     this->do_beam_search(query, mem_L, l_search, beam_width, expanded_nodes_info, stats, nullptr);
+ 
+--- a/src/search/pipe_search.cpp
++++ b/src/search/pipe_search.cpp
+@@ -31,7 +31,7 @@
+   size_t SSDIndex<T, TagT>::pipe_search(const T *query, const uint64_t k_search, const uint32_t mem_L,
+                                         const uint64_t l_search, TagT *res_tags, float *distances,
+                                         const uint64_t beam_width, QueryStats *stats, NodeOut *node_out) {
+-    std::shared_lock lk(merge_lock);
++    std::shared_lock lk(merge_lock); PIPEANN_IOC_SCOPE(Query);
+     std::vector<Neighbor> expanded_nodes_info;
+     this->do_pipe_search(query, k_search, mem_L, l_search, beam_width, expanded_nodes_info, stats, nullptr, node_out);
+     return copy_top_k(expanded_nodes_info, k_search, res_tags, distances);
+--- a/src/update/direct_insert.cpp
++++ b/src/update/direct_insert.cpp
+@@ -28,7 +28,7 @@
+ 
+   template<typename T, typename TagT>
+   int SSDIndex<T, TagT>::insert_in_place(const T *point1, const TagT &tag, const Attributes *attrs) {
+-    PIPEANN_LW_BEGIN();
++    PIPEANN_LW_BEGIN(); PIPEANN_IOC_SCOPE(Insert);
+     PIPEANN_LW_START();
+     QueryBuffer *read_data = this->pop_query_buf(point1);
+     T *point = read_data->aligned_query<T>();  // normalized point for cosine.
+@@ -254,7 +254,7 @@
+                                 .writes = std::move(writes),
+                                 .pages_to_unlock = std::move(pages_locked),
+                                 .pages_to_deref = std::move(write_page_ref),
+-                                .terminate = false};
++                                .terminate = false}; PIPEANN_IOC_TASK(bg_task);
+       bg_tasks.push(bg_task);
+       bg_tasks.push_notify_all();
+     } else {
+@@ -293,8 +293,8 @@
+         delete task;
+         break;
+       }
+-
+-      reader->write(task->writes, ctx);
++      PIPEANN_IOC_TASK_SCOPE(task);
++      reader->write(task->writes, ctx); PIPEANN_IOC_TASK_DONE();
+       reader->free_io_buf(task->thread_data->update_buf, UPDATE_BUF_SIZE);
+       task->thread_data->update_buf = nullptr;
+ 
+--- a/src/utils/linux_aligned_file_reader.cpp
++++ b/src/utils/linux_aligned_file_reader.cpp
+@@ -550,7 +550,7 @@
+ namespace {
+   constexpr uint64_t kNoUserData = 0;
+   void execute_io(void *context, int fd, std::vector<IORequest> &reqs, uint64_t n_retries = 0, bool write = false) {
+-    io_uring *ring = (io_uring *) context;
++    io_uring *ring = (io_uring *) context; PIPEANN_IOC_TRY;
+     while (true) {
+       for (uint64_t j = 0; j < reqs.size(); j++) {
+         auto sqe = io_uring_get_sqe(ring);
+@@ -561,7 +561,7 @@
+           io_uring_prep_read(sqe, fd, reqs[j].buf, reqs[j].len, reqs[j].offset);
+         }
+       }
+-      io_uring_submit(ring);
++      io_uring_submit(ring); PIPEANN_IOC_BATCH(fd, reqs, write);
+ 
+       io_uring_cqe *cqe = nullptr;
+       bool fail = false;
+@@ -569,7 +569,7 @@
+         int ret = 0;
+         do {
+           ret = io_uring_wait_cqe(ring, &cqe);
+-        } while (ret == -EINTR);
++        } while (ret == -EINTR); PIPEANN_IOC_CQE(ret < 0 ? ret : cqe->res);
+ 
+         if (ret < 0 || cqe->res < 0) {
+           fail = true;
+@@ -694,7 +694,7 @@
+   } else {
+     io_uring_prep_read(sqe, fd, req.buf, req.len, req.offset);
+   }
+-  io_uring_submit(ring);
++  io_uring_submit(ring); PIPEANN_IOC_SEND(fd, req, write);
+ }
+ 
+ void LinuxAlignedFileReader::send_io(std::vector<IORequest> &reqs, void *ctx, bool write) {
+@@ -709,7 +709,7 @@
+       io_uring_prep_read(sqe, fd, reqs[j].buf, reqs[j].len, reqs[j].offset);
+     }
+   }
+-  io_uring_submit(ring);
++  io_uring_submit(ring); PIPEANN_IOC_SENDV(fd, reqs, write);
+ }
+ 
+ int LinuxAlignedFileReader::poll(void *ctx) {
+@@ -725,7 +725,7 @@
+     }
+     IORequest *req = (IORequest *) cqes[i]->user_data;
+     if (req != nullptr) {
+-      req->finished = true;
++      req->finished = true; PIPEANN_IOC_RECV(fd, *req, cqes[i]->res);
+     }
+     io_uring_cqe_seen(ring, cqes[i]);
+   }
+@@ -745,7 +745,7 @@
+     }
+     IORequest *req = (IORequest *) cqes[i]->user_data;
+     if (req != nullptr) {
+-      req->finished = true;
++      req->finished = true; PIPEANN_IOC_RECV(fd, *req, cqes[i]->res);
+       for (uint64_t i = 0; i < req->len / SECTOR_LEN; i++) {
+         uint32_t blk_no = req->offset / SECTOR_LEN + i;
+         pipeann::cache.put(pipeann::PageCacheKey(fd, blk_no), (uint8_t *) req->buf + i * SECTOR_LEN, true);
+@@ -1015,7 +1015,7 @@
+       return false;
+     }
+   }
+-  req.finished = true;  // mark as finished for cache hit
++  req.finished = true; PIPEANN_IOC_HIT(fd, req);  // mark as finished for cache hit
+   return true;
+ }
+ 

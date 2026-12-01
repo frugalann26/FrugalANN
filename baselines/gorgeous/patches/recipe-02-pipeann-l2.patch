@@ -1,0 +1,13 @@
+--- a/recipe/portable/CMakeLists.txt
++++ b/recipe/portable/CMakeLists.txt
+@@ -30,3 +30,10 @@
+ target_link_libraries(search_disk_index PRIVATE gorgeous_static ${BOOST_OPTIONS_LIBRARY})
+ set_target_properties(search_disk_index PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+   BUILD_RPATH "${DEPS_PREFIX}/usr/lib/x86_64-linux-gnu")
++
++add_library(pipeann_l2 OBJECT "${GORGEOUS_SOURCE}/src/pipeann_l2.cpp")
++target_include_directories(pipeann_l2 PRIVATE "${GORGEOUS_SOURCE}/include")
++target_compile_options(pipeann_l2 PRIVATE -g -O3 -march=native -mtune=native -ftree-vectorize -funroll-loops)
++target_link_libraries(pipeann_l2 PRIVATE OpenMP::OpenMP_CXX)
++set_target_properties(pipeann_l2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
++target_sources(gorgeous_static PRIVATE $<TARGET_OBJECTS:pipeann_l2>)

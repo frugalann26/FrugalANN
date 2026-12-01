@@ -1,0 +1,128 @@
+--- a/src/distance.cpp
++++ b/src/distance.cpp
+@@ -123,50 +123,6 @@
+     return (float) result;
+   }
+ 
+-#ifndef _WINDOWS
+-  float DistanceL2Float::compare(const float *a, const float *b,
+-                                 uint32_t size) const {
+-    a = (const float *) __builtin_assume_aligned(a, 32);
+-    b = (const float *) __builtin_assume_aligned(b, 32);
+-#else
+-  float DistanceL2Float::compare(const float *a, const float *b,
+-                                 uint32_t size) const {
+-#endif
+-
+-    float result = 0;
+-#ifdef USE_AVX2
+-    // assume size is divisible by 8
+-    uint16_t niters = (uint16_t)(size / 8);
+-    __m256   sum = _mm256_setzero_ps();
+-    for (uint16_t j = 0; j < niters; j++) {
+-      // scope is a[8j:8j+7], b[8j:8j+7]
+-      // load a_vec
+-      if (j < (niters - 1)) {
+-        _mm_prefetch((char *) (a + 8 * (j + 1)), _MM_HINT_T0);
+-        _mm_prefetch((char *) (b + 8 * (j + 1)), _MM_HINT_T0);
+-      }
+-      __m256 a_vec = _mm256_load_ps(a + 8 * j);
+-      // load b_vec
+-      __m256 b_vec = _mm256_load_ps(b + 8 * j);
+-      // a_vec - b_vec
+-      __m256 tmp_vec = _mm256_sub_ps(a_vec, b_vec);
+-
+-      sum = _mm256_fmadd_ps(tmp_vec, tmp_vec, sum);
+-    }
+-
+-    // horizontal add sum
+-    result = _mm256_reduce_add_ps(sum);
+-#else
+-#ifndef _WINDOWS
+-#pragma omp simd reduction(+ : result) aligned(a, b : 32)
+-#endif
+-    for (int32_t i = 0; i < (int32_t) size; i++) {
+-      result += (a[i] - b[i]) * (a[i] - b[i]);
+-    }
+-#endif
+-    return result;
+-  }
+-
+   float SlowDistanceL2Float::compare(const float *a, const float *b,
+                                      uint32_t length) const {
+     float result = 0.0f;
+--- /dev/null
++++ b/src/pipeann_l2.cpp
+@@ -0,0 +1,72 @@
++// DistanceL2Float::compare and its helpers as in PipeANN src/utils/distance.cpp (Apache License 2.0).
++#include <immintrin.h>
++#include <cstdint>
++#include "distance.h"
++
++#ifndef __AVX512F__
++#error "PipeANN's USE_AVX512 compare path: build with -march=native on an AVX-512 host"
++#endif
++#define USE_AVX512
++
++namespace diskann {
++#define DIFF128 diff128
++#define DIFF256 diff256
++
++#define REPEAT(type, ctype, delta, load, exec, acc, result) \
++  {                                                         \
++    type c1 = load((ctype *) (pX));                         \
++    type c2 = load((ctype *) (pY));                         \
++    pX += delta;                                            \
++    pY += delta;                                            \
++    result = acc(result, exec(c1, c2));                     \
++  }
++
++  inline __m128 _mm_sqdf_ps(__m128 X, __m128 Y) {
++    __m128 d = _mm_sub_ps(X, Y);
++    return _mm_mul_ps(d, d);
++  }
++
++  inline __m256 _mm256_sqdf_ps(__m256 X, __m256 Y) {
++    __m256 d = _mm256_sub_ps(X, Y);
++    return _mm256_mul_ps(d, d);
++  }
++
++  inline __m512 _mm512_sqdf_ps(__m512 X, __m512 Y) {
++    __m512 d = _mm512_sub_ps(X, Y);
++    return _mm512_mul_ps(d, d);
++  }
++
++  float DistanceL2Float::compare(const float *pX, const float *pY, uint32_t length) const {
++    const float *pEnd16 = pX + ((length >> 4) << 4);
++    const float *pEnd8 = pX + ((length >> 3) << 3);
++    const float *pEnd4 = pX + ((length >> 2) << 2);
++    const float *pEnd1 = pX + length;
++
++#if defined(USE_AVX2) or defined(USE_AVX512)
++#ifdef USE_AVX512
++    __m512 diff512 = _mm512_setzero_ps();
++    while (pX < pEnd16) {
++      REPEAT(__m512, const float, 16, _mm512_loadu_ps, _mm512_sqdf_ps, _mm512_add_ps, diff512)
++    }
++    __m256 diff256 = _mm256_add_ps(_mm512_castps512_ps256(diff512), _mm512_extractf32x8_ps(diff512, 1));
++#else
++    __m256 diff256 = _mm256_setzero_ps();
++#endif
++    while (pX < pEnd8) {
++      REPEAT(__m256, const float, 8, _mm256_loadu_ps, _mm256_sqdf_ps, _mm256_add_ps, diff256)
++    }
++    __m128 diff128 = _mm_add_ps(_mm256_castps256_ps128(diff256), _mm256_extractf128_ps(diff256, 1));
++    while (pX < pEnd4) {
++      REPEAT(__m128, const float, 4, _mm_loadu_ps, _mm_sqdf_ps, _mm_add_ps, diff128)
++    }
++    float diff = DIFF128[0] + DIFF128[1] + DIFF128[2] + DIFF128[3];
++#else
++    float diff = 0.0f;
++#endif
++    while (pX < pEnd1) {
++      float c1 = (*pX++) - (*pY++);
++      diff += c1 * c1;
++    }
++    return diff;
++  }
++}

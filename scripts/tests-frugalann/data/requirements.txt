@@ -1,0 +1,4 @@
+# fetch_passages.py, canonical.py, assemble.py (Python 3.10 or newer)
+numpy
+pyarrow
+huggingface_hub

@@ -1,0 +1,44 @@
+--- /dev/null
++++ b/recipe/portable/CMakeLists.txt
+@@ -0,0 +1,32 @@
++cmake_minimum_required(VERSION 3.16)
++project(gorgeous_portable LANGUAGES CXX)
++set(CMAKE_CXX_STANDARD 17)
++set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
++if(NOT IS_DIRECTORY "${GORGEOUS_SOURCE}/src")
++  message(FATAL_ERROR "GORGEOUS_SOURCE must be the patched Gorgeous source")
++endif()
++find_package(OpenMP REQUIRED)
++find_library(OPENBLAS_LIBRARY openblas REQUIRED)
++find_library(TBB_LIBRARY tbb REQUIRED)
++find_library(AIO_LIBRARY aio REQUIRED)
++find_library(TCMALLOC_LIBRARY tcmalloc REQUIRED)
++find_library(BOOST_OPTIONS_LIBRARY boost_program_options
++  HINTS "${DEPS_PREFIX}/usr/lib/x86_64-linux-gnu" REQUIRED)
++set(SOURCE_FILES ann_exception.cpp aux_utils.cpp distance.cpp index.cpp
++  linux_aligned_file_reader.cpp math_utils.cpp natural_number_map.cpp
++  natural_number_set.cpp memory_mapper.cpp partition_and_pq.cpp logger.cpp utils.cpp
++  gorgeous/deco_index.cpp gorgeous/index_search.cpp gorgeous/index_search_dup_graph.cpp
++  starling/page_search.cpp starling/pq_flash_index.cpp file_io_manager.cpp)
++list(TRANSFORM SOURCE_FILES PREPEND "${GORGEOUS_SOURCE}/src/")
++add_library(gorgeous_static STATIC ${SOURCE_FILES})
++target_include_directories(gorgeous_static PUBLIC "${GORGEOUS_SOURCE}/include"
++  "${CMAKE_CURRENT_SOURCE_DIR}/compat" "${DEPS_PREFIX}/usr/include")
++target_compile_options(gorgeous_static PUBLIC -Ofast -DNDEBUG -march=native -mtune=native
++  -ftree-vectorize -fno-builtin-malloc -fno-builtin-calloc -fno-builtin-realloc
++  -fno-builtin-free -fopenmp-simd -funroll-loops -DUSE_AVX2)
++target_link_libraries(gorgeous_static PUBLIC OpenMP::OpenMP_CXX ${OPENBLAS_LIBRARY}
++  ${TBB_LIBRARY} ${AIO_LIBRARY} ${TCMALLOC_LIBRARY} pthread dl m)
++add_executable(search_disk_index "${GORGEOUS_SOURCE}/tests/search_disk_index.cpp")
++target_link_libraries(search_disk_index PRIVATE gorgeous_static ${BOOST_OPTIONS_LIBRARY})
++set_target_properties(search_disk_index PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
++  BUILD_RPATH "${DEPS_PREFIX}/usr/lib/x86_64-linux-gnu")
+--- /dev/null
++++ b/recipe/portable/compat/mkl.h
+@@ -0,0 +1,6 @@
++#pragma once
++#include <cblas.h>
++using MKL_INT = int;
++inline void mkl_set_num_threads(int threads) {
++  openblas_set_num_threads(threads);
++}

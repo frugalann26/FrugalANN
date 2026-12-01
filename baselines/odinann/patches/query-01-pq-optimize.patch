@@ -1,0 +1,80 @@
+--- /dev/null
++++ b/include/adc_kernels.h
+@@ -0,0 +1,56 @@
++#pragma once
++
++#include <immintrin.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++
++#ifndef __AVX512F__
++#error "the routing PQ kernels need AVX-512F"
++#endif
++
++namespace adc {
++
++  template<uint64_t G>
++  inline void lookup_simd16_grouped(const uint8_t *codes, const uint64_t n, const uint64_t nch, const float *T,
++                                    float *out) {
++    static_assert(G % 4 == 0, "group must be a multiple of 4 chunks");
++    const __m512i lane = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
++    const __m512i vnch = _mm512_set1_epi32((int) nch);
++    const __m512i low8 = _mm512_set1_epi32(0xFF);
++    memset(out, 0, n * sizeof(float));
++    for (uint64_t c0 = 0; c0 < nch; c0 += G) {
++      const uint64_t c1 = std::min<uint64_t>(nch, c0 + G);
++      const uint64_t c4 = c0 + ((c1 - c0) & ~uint64_t(3));
++      for (uint64_t p0 = 0; p0 < n; p0 += 16) {
++        const uint64_t rem = n - p0;
++        const __mmask16 m = rem >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << rem) - 1u);
++        const __m512i row = _mm512_mullo_epi32(_mm512_add_epi32(lane, _mm512_set1_epi32((int) p0)), vnch);
++        __m512 acc = _mm512_maskz_loadu_ps(m, out + p0);
++        uint64_t c = c0;
++        for (; c < c4; c += 4) {
++          const __m512i w = _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), m,
++                                                        _mm512_add_epi32(row, _mm512_set1_epi32((int) c)), codes, 1);
++          const float *t = T + 256 * c;
++          const __m512i i0 = _mm512_and_si512(w, low8);
++          const __m512i i1 = _mm512_and_si512(_mm512_srli_epi32(w, 8), low8);
++          const __m512i i2 = _mm512_and_si512(_mm512_srli_epi32(w, 16), low8);
++          const __m512i i3 = _mm512_srli_epi32(w, 24);
++          acc = _mm512_add_ps(acc, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, i0, t, 4));
++          acc = _mm512_add_ps(acc, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, i1, t + 256, 4));
++          acc = _mm512_add_ps(acc, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, i2, t + 512, 4));
++          acc = _mm512_add_ps(acc, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, i3, t + 768, 4));
++        }
++        for (; c < c1; ++c) {
++          const __m512i w = _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), m,
++                                                        _mm512_add_epi32(row, _mm512_set1_epi32((int) c)), codes, 1);
++          acc = _mm512_add_ps(
++              acc, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, _mm512_and_si512(w, low8), T + 256 * c, 4));
++        }
++        _mm512_mask_storeu_ps(out + p0, m, acc);
++      }
++    }
++  }
++
++}  // namespace adc
+--- a/include/nbr/pq_nbr.h
++++ b/include/nbr/pq_nbr.h
+@@ -10,6 +10,7 @@
+ #include "utils/tsl/robin_map.h"
+ #include "utils/kmeans_utils.h"
+ #include "utils/cached_io.h"
++#include "adc_kernels.h"
+ 
+ namespace pipeann {
+   template<typename T>
+@@ -65,8 +66,8 @@
+     void compute_dists(QueryBuffer *query_buf, const uint32_t *ids, const uint64_t n_ids) {
+       pq_mu.lock_shared();
+       aggregate_coords(ids, n_ids, this->data.data(), pq_table.n_chunks, query_buf->nbr_vec_scratch);
+-      pq_dist_lookup(query_buf->nbr_vec_scratch, n_ids, pq_table.n_chunks, query_buf->nbr_ctx_scratch,
+-                     query_buf->aligned_dist_scratch);
++      adc::lookup_simd16_grouped<16>(query_buf->nbr_vec_scratch, n_ids, pq_table.n_chunks, query_buf->nbr_ctx_scratch,
++                                     query_buf->aligned_dist_scratch);
+       pq_mu.unlock_shared();
+     }
+ 

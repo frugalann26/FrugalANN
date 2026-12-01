@@ -1,0 +1,23 @@
+--- a/growth_core.h
++++ b/growth_core.h
+@@ -27,6 +27,10 @@
+ #include <thread>
+ #include <vector>
+ 
++#ifdef PIPEANN_LOCK_WAIT
++#include "utils/lock_wait.h"
++#endif
++
+ namespace growth {
+ 
+   using Clock = std::chrono::steady_clock;
+@@ -520,6 +524,9 @@
+     std::ofstream f(dir + "/inserts.bin", std::ios::binary | std::ios::app);
+     f.write(reinterpret_cast<const char *>(recs.data()), std::streamsize(recs.size() * sizeof(InsertRec)));
+     need(f.good(), "write inserts");
++#ifdef PIPEANN_LOCK_WAIT
++    pipeann::lockwait::append_step(dir, recs.size());
++#endif
+   }
+ 
+   struct DiskCounters {

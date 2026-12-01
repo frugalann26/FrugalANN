@@ -1,0 +1,128 @@
+--- /dev/null
++++ b/tools/compact_graph_builder.cpp
+@@ -0,0 +1,125 @@
++#include <algorithm>
++#include <cerrno>
++#include <cstdint>
++#include <cstring>
++#include <fcntl.h>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <vector>
++
++static void require(bool ok, const std::string &why) {
++  if (!ok)
++    throw std::runtime_error(why);
++}
++static uint16_t u16(const char *p) {
++  uint16_t x;
++  std::memcpy(&x, p, 2);
++  return x;
++}
++static uint32_t u32(const char *p) {
++  uint32_t x;
++  std::memcpy(&x, p, 4);
++  return x;
++}
++static uint64_t u64(const char *p) {
++  uint64_t x;
++  std::memcpy(&x, p, 8);
++  return x;
++}
++static void put32(char *p, uint32_t x) {
++  std::memcpy(p, &x, 4);
++}
++static void write_all(int fd, const char *p, size_t n) {
++  while (n) {
++    const ssize_t done = ::write(fd, p, n);
++    if (done < 0 && errno == EINTR)
++      continue;
++    require(done > 0, "write failed");
++    p += done;
++    n -= done;
++  }
++}
++
++int main(int argc, char **argv) try {
++  require(
++      argc == 6,
++      "usage: compact_graph_builder GRAPH OUTPUT_PREFIX N D NODES_PER_PAGE");
++  const std::string input = argv[1], prefix = argv[2];
++  const uint64_t    expected_n = std::stoull(argv[3]);
++  const uint64_t    expected_d = std::stoull(argv[4]);
++  const uint64_t    nodes_per_page = std::stoull(argv[5]);
++  require(nodes_per_page >= 1 && nodes_per_page <= 5,
++          "NODES_PER_PAGE must be 1..5");
++  const int in = ::open(input.c_str(), O_RDONLY);
++  require(in >= 0, "cannot open graph");
++  struct stat st {};
++  require(::fstat(in, &st) == 0, "cannot stat graph");
++  const char *src = static_cast<const char *>(
++      ::mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, in, 0));
++  require(src != MAP_FAILED, "mmap failed");
++  require(u32(src) >= 11 && u32(src) <= 13 && u32(src + 4) == 1,
++          "bad graph header");
++  const uint64_t n = u64(src + 8), d = u64(src + 16), record = u64(src + 32);
++  const uint64_t split_per_page = u64(src + 40), r = u64(src + 64);
++  require(n == expected_n && d == expected_d && r == 192 && record == 772 &&
++              split_per_page == 5,
++          "graph header mismatch");
++  require(uint64_t(st.st_size) == 4096 + ((n + 4) / 5) * 4096,
++          "graph size mismatch");
++  const uint64_t compact_per_page = nodes_per_page, page = 4096,
++                 header_bytes = 4 * (1 + nodes_per_page);
++  require(header_bytes + compact_per_page * record <= page, "page overflow");
++  const uint64_t    pages = (n + compact_per_page - 1) / compact_per_page;
++  const uint64_t    output_bytes = (pages + 1) * page;
++  const std::string complete = prefix + "_disk_graph.index";
++  const std::string partial = complete + ".partial";
++  require(::access(complete.c_str(), F_OK) != 0 &&
++              ::access(partial.c_str(), F_OK) != 0,
++          "output exists");
++  const int out = ::open(partial.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
++  require(out >= 0, "cannot create output");
++  std::vector<char> zero(page, 0);
++  write_all(out, zero.data(), page);
++  constexpr uint64_t batch_pages = 4096;
++  std::vector<char>  batch(batch_pages * page, 0);
++  for (uint64_t first = 0; first < pages; first += batch_pages) {
++    const uint64_t count = std::min(batch_pages, pages - first);
++    std::fill(batch.begin(), batch.begin() + count * page, 0);
++    for (uint64_t p = 0; p < count; ++p) {
++      char          *dst = batch.data() + p * page;
++      const uint64_t first_id = (first + p) * compact_per_page;
++      const uint32_t members =
++          std::min<uint64_t>(compact_per_page, n - first_id);
++      put32(dst, members);
++      for (uint32_t j = 0; j < members; ++j) {
++        const uint64_t id = first_id + j;
++        const char    *record_src = src + 4096 + (id / split_per_page) * 4096 +
++                                 (id % split_per_page) * record;
++        const uint16_t degree = u16(record_src);
++        require(degree <= r && u16(record_src + 2) == 0, "bad degree");
++        put32(dst + 4 + 4 * j, id);
++        char *record_dst = dst + header_bytes + j * record;
++        put32(record_dst, degree);
++        std::memcpy(record_dst + 4, record_src + 4, degree * 4);
++        for (uint16_t k = 0; k < degree; ++k)
++          require(u32(record_src + 4 + 4 * k) < n, "neighbor id out of range");
++      }
++    }
++    write_all(out, batch.data(), count * page);
++    if ((first + count) % 1000000 < batch_pages || first + count == pages)
++      std::cout << "compact_pages=" << first + count << "/" << pages
++                << std::endl;
++  }
++  require(::fsync(out) == 0 && ::close(out) == 0, "fsync/close failed");
++  require(::rename(partial.c_str(), complete.c_str()) == 0, "rename failed");
++  std::cout << "compact_graph_bytes=" << output_bytes << " pages=" << pages
++            << " nodes_per_page=" << compact_per_page << std::endl;
++  return 0;
++} catch (const std::exception &e) {
++  std::cerr << "compact_graph_builder: " << e.what() << std::endl;
++  return 1;
++}

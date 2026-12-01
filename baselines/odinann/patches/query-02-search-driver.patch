@@ -1,0 +1,586 @@
+--- /dev/null
++++ b/native_pipeann_sweep.cpp
+@@ -0,0 +1,583 @@
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <filesystem>
++#include <fstream>
++#include <iomanip>
++#include <iostream>
++#include <limits>
++#include <numeric>
++#include <set>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <system_error>
++#include <utility>
++#include <vector>
++#include <omp.h>
++#include <sched.h>
++#include <sys/resource.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include "linux_aligned_file_reader.h"
++#include "nbr/nbr.h"
++#include "ssd_index.h"
++#ifndef USE_URING
++#error "native_pipeann_sweep needs the io_uring build (IO_ENGINE=uring)"
++#endif
++#include "liburing.h"
++
++namespace fs = std::filesystem;
++using Clock = std::chrono::steady_clock;
++
++#ifdef READ_ONLY_TESTS
++constexpr bool kReadOnlyTests = true;
++#else
++constexpr bool kReadOnlyTests = false;
++#endif
++#ifdef NO_MAPPING
++constexpr bool kNoMapping = true;
++#else
++constexpr bool kNoMapping = false;
++#endif
++#ifdef BG_IO_THREAD
++constexpr bool kBgIoThread = true;
++#else
++constexpr bool kBgIoThread = false;
++#endif
++
++enum class RingMode { Flag0, SqpollDedicated, Native };
++
++RingMode ring_mode(const std::string &s) {
++  if (s == "flag0")
++    return RingMode::Flag0;
++  if (s == "sqpoll_dedicated")
++    return RingMode::SqpollDedicated;
++  if (s == "native")
++    return RingMode::Native;
++  throw std::runtime_error("RING_MODE must be flag0, sqpoll_dedicated or native");
++}
++
++uint64_t integer(const std::string &s, const char *name, bool allow_zero = false) {
++  if (s.empty() || !std::all_of(s.begin(), s.end(), [](unsigned char c) { return c >= '0' && c <= '9'; }))
++    throw std::runtime_error(std::string("Invalid integer: ") + name);
++  const auto n = std::stoull(s);
++  if (!allow_zero && n == 0)
++    throw std::runtime_error(std::string("Zero is invalid: ") + name);
++  return n;
++}
++
++std::string quoted(const std::string &s) {
++  std::ostringstream out;
++  out << '"';
++  for (unsigned char c : s) {
++    if (c == '\\' || c == '"')
++      out << '\\' << c;
++    else if (c < 0x20)
++      out << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<unsigned>(c);
++    else
++      out << c;
++  }
++  out << '"';
++  return out.str();
++}
++
++std::ofstream output(const fs::path &path) {
++  if (fs::exists(path))
++    throw std::runtime_error("Refusing to overwrite " + path.string());
++  std::ofstream out;
++  out.exceptions(std::ios::failbit | std::ios::badbit);
++  out.open(path);
++  out << std::setprecision(17);
++  return out;
++}
++
++double cpu_seconds(const rusage &r) {
++  return r.ru_utime.tv_sec + r.ru_utime.tv_usec / 1e6 + r.ru_stime.tv_sec + r.ru_stime.tv_usec / 1e6;
++}
++
++std::string affinity(pid_t tid = 0) {
++  cpu_set_t mask;
++  CPU_ZERO(&mask);
++  if (sched_getaffinity(tid, sizeof(mask), &mask) != 0)
++    return "ERROR";
++  std::ostringstream out;
++  bool first = true;
++  for (int c = 0; c < CPU_SETSIZE; ++c)
++    if (CPU_ISSET(c, &mask)) {
++      if (!first)
++        out << ';';
++      out << c;
++      first = false;
++    }
++  return out.str();
++}
++
++std::vector<int> parse_cpus(const std::string &s, unsigned threads, const char *name) {
++  cpu_set_t allowed;
++  CPU_ZERO(&allowed);
++  if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
++    throw std::runtime_error("sched_getaffinity failed");
++  std::stringstream in(s);
++  std::string piece;
++  std::vector<int> cpus;
++  std::set<int> unique;
++  while (std::getline(in, piece, ',')) {
++    const uint64_t value = integer(piece, "CPU ID", true);
++    if (value >= CPU_SETSIZE || !CPU_ISSET(static_cast<int>(value), &allowed))
++      throw std::runtime_error(std::string(name) + " has a CPU outside the actual allocation affinity");
++    const int c = static_cast<int>(value);
++    if (!unique.insert(c).second)
++      throw std::runtime_error(std::string(name) + " repeats a CPU ID");
++    cpus.push_back(c);
++  }
++  if (cpus.size() != threads)
++    throw std::runtime_error(std::string(name) + " must contain exactly THREADS distinct CPUs");
++  return cpus;
++}
++
++std::pair<uint32_t, uint32_t> bin_header(const std::string &path) {
++  std::ifstream input(path, std::ios::binary);
++  input.exceptions(std::ios::failbit | std::ios::badbit);
++  uint32_t header[2];
++  input.read(reinterpret_cast<char *>(header), sizeof(header));
++  if (header[0] == 0 || header[1] == 0)
++    throw std::runtime_error("Empty bin header: " + path);
++  return {header[0], header[1]};
++}
++
++double quantile(std::vector<double> values, double p) {
++  std::sort(values.begin(), values.end());
++  const double pos = p * (values.size() - 1);
++  const auto lo = static_cast<size_t>(std::floor(pos));
++  const auto hi = static_cast<size_t>(std::ceil(pos));
++  return values[lo] + (values[hi] - values[lo]) * (pos - lo);
++}
++
++std::string trim(const std::string &s) {
++  const auto b = s.find_first_not_of(" \t");
++  const auto e = s.find_last_not_of(" \t\n");
++  return b == std::string::npos ? "" : s.substr(b, e - b + 1);
++}
++
++struct TaskSnap {
++  long tid = -1;
++  std::string comm, allowed;
++  char state = '?';
++  unsigned long long utime = 0, stime = 0;
++  int processor = -1;
++  long voluntary = -1, nonvoluntary = -1;
++};
++
++std::vector<TaskSnap> snapshot_tasks() {
++  std::vector<TaskSnap> out;
++  std::error_code ec;
++  for (const auto &entry : fs::directory_iterator("/proc/self/task", ec)) {
++    try {
++      TaskSnap s;
++      s.tid = std::stol(entry.path().filename().string());
++      std::ifstream comm(entry.path() / "comm");
++      std::ifstream stat(entry.path() / "stat");
++      std::string line;
++      if (!std::getline(comm, s.comm) || !std::getline(stat, line))
++        continue;
++      const auto rp = line.rfind(')');
++      if (rp == std::string::npos || rp + 2 > line.size())
++        continue;
++      std::istringstream rest(line.substr(rp + 2));
++      std::vector<std::string> f;
++      for (std::string tok; rest >> tok;)
++        f.push_back(tok);
++      if (f.size() < 37)
++        continue;
++      s.state = f[0][0];
++      s.utime = std::stoull(f[14 - 3]);
++      s.stime = std::stoull(f[15 - 3]);
++      s.processor = std::stoi(f[39 - 3]);
++      std::ifstream status(entry.path() / "status");
++      while (std::getline(status, line)) {
++        if (line.rfind("Cpus_allowed_list:", 0) == 0)
++          s.allowed = trim(line.substr(18));
++        else if (line.rfind("voluntary_ctxt_switches:", 0) == 0)
++          s.voluntary = std::stol(line.substr(24));
++        else if (line.rfind("nonvoluntary_ctxt_switches:", 0) == 0)
++          s.nonvoluntary = std::stol(line.substr(27));
++      }
++      out.push_back(s);
++    } catch (const std::exception &) {
++      continue;
++    }
++  }
++  if (ec)
++    throw std::runtime_error("Cannot list /proc/self/task: " + ec.message());
++  std::sort(out.begin(), out.end(), [](const TaskSnap &a, const TaskSnap &b) { return a.tid < b.tid; });
++  return out;
++}
++
++long find_poller(long creator_tid) {
++  const std::string want = ("iou-sqp-" + std::to_string(creator_tid)).substr(0, 15);
++  for (int attempt = 0; attempt < 400; ++attempt) {
++    std::error_code ec;
++    for (const auto &entry : fs::directory_iterator("/proc/self/task", ec)) {
++      std::ifstream comm(entry.path() / "comm");
++      std::string name;
++      if (std::getline(comm, name) && name == want)
++        return std::stol(entry.path().filename().string());
++    }
++    usleep(5000);
++  }
++  return -1;
++}
++
++std::pair<std::string, std::string> sq_fdinfo(int fd) {
++  std::ifstream in("/proc/self/fdinfo/" + std::to_string(fd));
++  std::string line, thread = "absent", cpu = "absent";
++  while (std::getline(in, line)) {
++    if (line.rfind("SqThread:", 0) == 0)
++      thread = trim(line.substr(9));
++    else if (line.rfind("SqThreadCpu:", 0) == 0)
++      cpu = trim(line.substr(12));
++  }
++  return {thread, cpu};
++}
++
++int run(int argc, char **argv) {
++  if (argc != 15 && argc != 16) {
++    std::cerr << "Usage: native_pipeann_sweep PREFIX QUERY GT OUTPUT_DIR THREADS BEAM L K CPU_LIST WARMUP_COUNT"
++                 " EXPECTED_N EXPECTED_DIM EXPECTED_R RING_MODE [POLLER_CPU_LIST]\n";
++    return 2;
++  }
++  const std::string prefix = argv[1], query_path = argv[2], gt_path = argv[3];
++  const fs::path outdir = argv[4];
++  const uint64_t threads64 = integer(argv[5], "THREADS");
++  const uint64_t beam = integer(argv[6], "BEAM"), L = integer(argv[7], "L"), k = integer(argv[8], "K");
++  const uint64_t warmup = integer(argv[10], "WARMUP_COUNT", true);
++  const uint64_t expected_n = integer(argv[11], "EXPECTED_N");
++  const uint64_t expected_d = integer(argv[12], "EXPECTED_DIM");
++  const uint64_t expected_r = integer(argv[13], "EXPECTED_R");
++  const std::string mode_name = argv[14];
++  const RingMode mode = ring_mode(mode_name);
++  if (threads64 > 128 || beam > MAX_N_SECTOR_READS || k > L || L > UINT32_MAX)
++    throw std::runtime_error("Invalid thread/beam/L/K range");
++  const unsigned threads = static_cast<unsigned>(threads64);
++  const auto cpus = parse_cpus(argv[9], threads, "CPU_LIST");
++  std::vector<int> poller_cpus;
++  if (mode == RingMode::SqpollDedicated) {
++    if (argc != 16)
++      throw std::runtime_error("sqpoll_dedicated needs POLLER_CPU_LIST");
++    poller_cpus = parse_cpus(argv[15], threads, "POLLER_CPU_LIST");
++    for (int c : poller_cpus)
++      if (std::find(cpus.begin(), cpus.end(), c) != cpus.end())
++        throw std::runtime_error("POLLER_CPU_LIST must be disjoint from CPU_LIST");
++  } else if (argc == 16) {
++    throw std::runtime_error("POLLER_CPU_LIST is only valid for sqpoll_dedicated");
++  }
++  fs::create_directories(outdir);
++  for (const char *name :
++       {"summary.json", "queries.csv", "results.csv", "workers.csv", "run-config.json", "rings.csv", "tasks.csv"})
++    if (fs::exists(outdir / name))
++      throw std::runtime_error(std::string("Output already exists: ") + name);
++
++  const auto qh = bin_header(query_path), gh = bin_header(gt_path);
++  if (qh.second != expected_d || qh.first != gh.first || gh.second < k || warmup > qh.first)
++    throw std::runtime_error("Query/GT dimensions, count, K, or warmup contract mismatch");
++  if (fs::file_size(query_path) != 8ULL + 4ULL * qh.first * qh.second)
++    throw std::runtime_error("Query must be an exact-size FP32 fbin");
++  const auto gt_values = static_cast<uint64_t>(gh.first) * gh.second;
++  const auto gt_bytes = fs::file_size(gt_path);
++  if (gt_bytes != 8 + 4 * gt_values && gt_bytes != 8 + 8 * gt_values)
++    throw std::runtime_error("GT must contain IDs, or IDs followed by FP32 distances; tagged GT is not supported");
++
++  size_t nq = 0, dim = 0, gt_nq = 0, gt_dim = 0;
++  std::unique_ptr<float[]> queries;
++  pipeann::load_bin<float>(query_path, queries, nq, dim);
++  for (size_t i = 0; i < nq * dim; ++i)
++    if (!std::isfinite(queries[i]))
++      throw std::runtime_error("Non-finite query value");
++  uint32_t *gt_ids_raw = nullptr;
++  float *gt_dist_raw = nullptr;
++  pipeann::load_truthset(gt_path, gt_ids_raw, gt_dist_raw, gt_nq, gt_dim);
++  std::unique_ptr<uint32_t[]> gt_ids(gt_ids_raw);
++  std::unique_ptr<float[]> gt_dist(gt_dist_raw);
++  for (size_t i = 0; i < nq; ++i) {
++    std::set<uint32_t> ids;
++    for (size_t j = 0; j < k; ++j) {
++      if (gt_ids[i * gt_dim + j] >= expected_n || !ids.insert(gt_ids[i * gt_dim + j]).second)
++        throw std::runtime_error("Invalid or duplicate first-K ground-truth ID");
++    }
++    if (gt_dist)
++      for (size_t j = 0; j < gt_dim; ++j)
++        if (!std::isfinite(gt_dist[i * gt_dim + j]) || (j && gt_dist[i * gt_dim + j] < gt_dist[i * gt_dim + j - 1]))
++          throw std::runtime_error("Ground-truth distances must be finite and sorted");
++  }
++
++  pipeann::SSDIndexMetadata<float> metadata;
++  metadata.load_from_disk_index(prefix + "_disk.index");
++  if (metadata.npoints != expected_n || metadata.data_dim != expected_d || metadata.range != expected_r)
++    throw std::runtime_error("Loaded graph does not match expected N/D/R");
++  if (metadata.range_dense != metadata.range || metadata.attr_size != 0)
++    throw std::runtime_error("The index must be a non-densified, unfiltered graph");
++  const uint64_t read_size = metadata.io_size();
++  const uint64_t expected_disk_bytes =
++      SECTOR_LEN + (metadata.nnodes_per_sector ? DIV_ROUND_UP(expected_n, metadata.nnodes_per_sector) * SECTOR_LEN
++                                               : expected_n * read_size);
++  if (fs::file_size(prefix + "_disk.index") != expected_disk_bytes)
++    throw std::runtime_error("Disk-index file size disagrees with its record metadata");
++
++  omp_set_dynamic(0);
++  omp_set_num_threads(threads);
++  const std::string process_affinity_at_start = affinity();
++  std::vector<std::pair<std::string, std::vector<TaskSnap>>> phases;
++  phases.emplace_back("before_load", snapshot_tasks());
++  std::shared_ptr<AlignedFileReader> reader(new LinuxAlignedFileReader());
++  auto *nbr = pipeann::get_nbr_handler<float>(pipeann::Metric::L2, "pq");
++  pipeann::IndexBuildParameters params;
++  params.max_nthreads = std::max<uint32_t>(16, 2 * threads);
++  pipeann::SSDIndex<float> index(pipeann::Metric::L2, reader, nbr, true, &params);
++  const int loaded = index.load(prefix.c_str(), false);
++  if (loaded != 0)
++    throw std::runtime_error("Index load failed: " + std::to_string(loaded));
++  phases.emplace_back("after_load", snapshot_tasks());
++
++  auto config = output(outdir / "run-config.json");
++  config << "{\n  \"index_prefix\": " << quoted(prefix) << ",\n  \"query_file\": " << quoted(query_path)
++         << ",\n  \"gt_file\": " << quoted(gt_path) << ",\n  \"threads\": " << threads << ",\n  \"beam\": " << beam
++         << ",\n  \"L\": " << L << ",\n  \"K\": " << k << ",\n  \"N\": " << expected_n << ",\n  \"D\": " << expected_d
++         << ",\n  \"R\": " << expected_r << ",\n  \"query_count\": " << nq << ",\n  \"warmup_count\": " << warmup
++         << ",\n  \"index_max_nthreads\": " << params.max_nthreads
++         << ",\n  \"query_buffers\": " << 2ULL * params.max_nthreads
++         << ",\n  \"memory_index_L\": 0,\n  \"metric\": \"l2\",\n  \"routing\": \"upstream PQ\","
++         << "\n  \"search_mode\": \"PIPE_SEARCH\",\n  \"record_request_bytes\": " << read_size
++         << ",\n  \"io_backend\": \"io_uring\",\n  \"ring_mode\": " << quoted(mode_name)
++         << ",\n  \"build_definitions\": {\"READ_ONLY_TESTS\": " << (kReadOnlyTests ? "true" : "false")
++         << ", \"NO_MAPPING\": " << (kNoMapping ? "true" : "false")
++         << ", \"BG_IO_THREAD\": " << (kBgIoThread ? "true" : "false")
++         << ", \"USE_URING\": true},\n  \"process_affinity_at_start\": " << quoted(process_affinity_at_start)
++         << ",\n  \"worker_cpu_ids\": [";
++  for (size_t i = 0; i < cpus.size(); ++i)
++    config << (i ? "," : "") << cpus[i];
++  config << "],\n  \"poller_cpu_ids\": [";
++  for (size_t i = 0; i < poller_cpus.size(); ++i)
++    config << (i ? "," : "") << poller_cpus[i];
++  config << "]\n}\n";
++  config.close();
++
++  std::vector<uint32_t> result_ids(nq * k, UINT32_MAX);
++  std::vector<float> result_dists(nq * k, std::numeric_limits<float>::infinity());
++  std::vector<size_t> returned(nq);
++  std::vector<pipeann::QueryStats> stats(nq);
++  std::vector<double> latency(nq);
++  std::vector<int> query_worker(nq), cpu_start(nq), cpu_end(nq), pin_error(threads), observed_start(threads),
++      observed_end(threads), poller_errno(threads, 0), ring_fd(threads, -1);
++  std::vector<unsigned> ring_flags(threads, 0);
++  std::vector<long> worker_tid(threads), poller_tid(threads, -1);
++  std::vector<std::string> affinity_start(threads), affinity_end(threads), poller_mask(threads), fd_sq_thread(threads),
++      fd_sq_cpu(threads);
++  std::atomic<bool> invalid_warmup(false);
++  int observed_workers = 0;
++  bool pin_failed = false;
++  Clock::time_point begin, end;
++  rusage usage_begin{}, usage_end{};
++#pragma omp parallel num_threads(threads)
++  {
++    const int worker = omp_get_thread_num();
++    worker_tid[worker] = syscall(SYS_gettid);
++    cpu_set_t mask;
++    CPU_ZERO(&mask);
++    CPU_SET(cpus[worker], &mask);
++    pin_error[worker] = sched_setaffinity(0, sizeof(mask), &mask) == 0 ? 0 : errno;
++    if (mode == RingMode::Flag0)
++      reader->register_thread(0);
++    if (mode == RingMode::SqpollDedicated) {
++      reader->register_thread(IORING_SETUP_SQPOLL);
++      poller_tid[worker] = find_poller(worker_tid[worker]);
++      if (poller_tid[worker] > 0) {
++        cpu_set_t pmask;
++        CPU_ZERO(&pmask);
++        CPU_SET(poller_cpus[worker], &pmask);
++        poller_errno[worker] =
++            sched_setaffinity(static_cast<pid_t>(poller_tid[worker]), sizeof(pmask), &pmask) == 0 ? 0 : errno;
++        poller_mask[worker] = affinity(static_cast<pid_t>(poller_tid[worker]));
++      } else {
++        poller_errno[worker] = -1;
++      }
++    }
++    observed_start[worker] = sched_getcpu();
++    affinity_start[worker] = affinity();
++#pragma omp barrier
++#pragma omp single
++    {
++      observed_workers = omp_get_num_threads();
++      pin_failed = observed_workers != static_cast<int>(threads);
++      for (unsigned t = 0; t < threads; ++t)
++        pin_failed =
++            pin_failed || pin_error[t] || affinity_start[t] != std::to_string(cpus[t]) || observed_start[t] != cpus[t];
++      if (mode == RingMode::SqpollDedicated)
++        for (unsigned t = 0; t < threads; ++t)
++          pin_failed = pin_failed || poller_errno[t] != 0 || poller_mask[t] != std::to_string(poller_cpus[t]);
++      phases.emplace_back("after_setup", snapshot_tasks());
++    }
++    if (!pin_failed) {
++      std::vector<uint32_t> warm_ids(k);
++      std::vector<float> warm_dists(k);
++#pragma omp for schedule(dynamic, 1)
++      for (int64_t i = 0; i < static_cast<int64_t>(warmup); ++i) {
++        const auto count =
++            index.pipe_search(queries.get() + i * dim, k, 0, L, warm_ids.data(), warm_dists.data(), beam);
++        if (count != k)
++          invalid_warmup.store(true);
++        for (size_t j = 0; j < count && j < k; ++j)
++          if (warm_ids[j] >= expected_n || !std::isfinite(warm_dists[j]))
++            invalid_warmup.store(true);
++      }
++#pragma omp single
++      {
++        phases.emplace_back("after_warmup", snapshot_tasks());
++        getrusage(RUSAGE_SELF, &usage_begin);
++        begin = Clock::now();
++      }
++#pragma omp for schedule(dynamic, 1)
++      for (int64_t i = 0; i < static_cast<int64_t>(nq); ++i) {
++        query_worker[i] = worker;
++        cpu_start[i] = sched_getcpu();
++        const auto start = Clock::now();
++        returned[i] = index.pipe_search(queries.get() + i * dim, k, 0, L, result_ids.data() + i * k,
++                                        result_dists.data() + i * k, beam, stats.data() + i);
++        const auto finish = Clock::now();
++        cpu_end[i] = sched_getcpu();
++        latency[i] = std::chrono::duration<double, std::micro>(finish - start).count();
++      }
++#pragma omp single
++      {
++        end = Clock::now();
++        getrusage(RUSAGE_SELF, &usage_end);
++        phases.emplace_back("after_timed", snapshot_tasks());
++      }
++    }
++    if (mode != RingMode::Native || !pin_failed) {
++      const auto *ring = static_cast<const io_uring *>(reader->get_ctx(IORING_SETUP_SQPOLL));
++      ring_flags[worker] = ring->flags;
++      ring_fd[worker] = ring->ring_fd;
++      const auto fdinfo = sq_fdinfo(ring->ring_fd);
++      fd_sq_thread[worker] = fdinfo.first;
++      fd_sq_cpu[worker] = fdinfo.second;
++    }
++    observed_end[worker] = sched_getcpu();
++    affinity_end[worker] = affinity();
++  }
++  auto workers = output(outdir / "workers.csv");
++  workers << "worker,tid,requested_cpu,pin_errno,observed_cpu_start,observed_cpu_end,affinity_start,affinity_end\n";
++  for (unsigned t = 0; t < threads; ++t)
++    workers << t << ',' << worker_tid[t] << ',' << cpus[t] << ',' << pin_error[t] << ',' << observed_start[t] << ','
++            << observed_end[t] << ',' << affinity_start[t] << ',' << affinity_end[t] << '\n';
++  workers.close();
++  auto rings = output(outdir / "rings.csv");
++  rings << "worker,worker_tid,cpu,ring_setup_flags,sqpoll,ring_fd,fdinfo_sq_thread,fdinfo_sq_thread_cpu,poller_tid,"
++           "requested_poller_cpu,poller_setaffinity_errno,poller_mask_readback\n";
++  for (unsigned t = 0; t < threads; ++t)
++    rings << t << ',' << worker_tid[t] << ',' << cpus[t] << ',' << ring_flags[t] << ','
++          << ((ring_flags[t] & IORING_SETUP_SQPOLL) ? 1 : 0) << ',' << ring_fd[t] << ',' << quoted(fd_sq_thread[t])
++          << ',' << quoted(fd_sq_cpu[t]) << ',' << poller_tid[t] << ',' << (poller_cpus.empty() ? -1 : poller_cpus[t])
++          << ',' << poller_errno[t] << ',' << quoted(poller_mask[t]) << '\n';
++  rings.close();
++  auto tasks = output(outdir / "tasks.csv");
++  tasks << "phase,tid,comm,state,utime_ticks,stime_ticks,last_cpu,cpus_allowed_list,voluntary_ctxt_switches,"
++           "nonvoluntary_ctxt_switches\n";
++  for (const auto &[phase, snap] : phases)
++    for (const auto &s : snap)
++      tasks << phase << ',' << s.tid << ',' << quoted(s.comm) << ',' << s.state << ',' << s.utime << ',' << s.stime
++            << ',' << s.processor << ',' << quoted(s.allowed) << ',' << s.voluntary << ',' << s.nonvoluntary << '\n';
++  tasks.close();
++  if (pin_failed || invalid_warmup.load())
++    throw std::runtime_error("Actual worker affinity, poller affinity or warmup correctness failed");
++  for (unsigned t = 0; t < threads; ++t)
++    if (affinity_end[t] != std::to_string(cpus[t]) || observed_end[t] != cpus[t])
++      throw std::runtime_error("Worker affinity changed during search");
++
++  uint64_t strict_hits = 0, submitted_bytes = 0, submitted_requests = 0;
++  std::vector<uint64_t> strict_query_hits(nq), io_bytes(nq), io_requests(nq);
++  for (size_t i = 0; i < nq; ++i) {
++    if (returned[i] != k || !std::isfinite(latency[i]) || latency[i] <= 0 || cpu_start[i] != cpus[query_worker[i]] ||
++        cpu_end[i] != cpus[query_worker[i]])
++      throw std::runtime_error("Query return count, latency, or observed CPU failed validation");
++    std::set<uint32_t> seen;
++    for (size_t j = 0; j < k; ++j) {
++      const auto id = result_ids[i * k + j];
++      if (id >= expected_n || !std::isfinite(result_dists[i * k + j]) || !seen.insert(id).second)
++        throw std::runtime_error("Result contains invalid IDs, duplicates, or non-finite distance");
++      for (size_t g = 0; g < k; ++g)
++        if (id == gt_ids[i * gt_dim + g])
++          ++strict_query_hits[i];
++    }
++    const double charged_bytes = stats[i].n_ios * SECTOR_LEN;
++    if (!std::isfinite(charged_bytes) || charged_bytes < 0 || charged_bytes > static_cast<double>(UINT64_MAX / 2))
++      throw std::runtime_error("Invalid I/O charge");
++    io_bytes[i] = static_cast<uint64_t>(std::llround(charged_bytes));
++    if (std::abs(charged_bytes - io_bytes[i]) > 1e-6 || io_bytes[i] % read_size)
++      throw std::runtime_error("I/O charge is not a multiple of the record read size");
++    io_requests[i] = io_bytes[i] / read_size;
++    strict_hits += strict_query_hits[i];
++    submitted_bytes += io_bytes[i];
++    submitted_requests += io_requests[i];
++  }
++  const double wall_seconds = std::chrono::duration<double>(end - begin).count();
++  const double strict_recall = static_cast<double>(strict_hits) / (nq * k);
++  const double tie_recall =
++      pipeann::calculate_recall(nq, gt_ids.get(), gt_dist.get(), gt_dim, result_ids.data(), k, k) / 100.0;
++  auto perquery = output(outdir / "queries.csv");
++  perquery
++      << "query_id,worker,cpu_start,cpu_end,e2e_us,returned_k,strict_hits,native_total_us,native_n_ios_4k_charge,"
++         "requested_bytes,requested_io_count,native_n_cmps,native_n_hops,native_cpu_us_field_pq_count,native_cpu_us2,"
++         "native_io_us,native_io_us1\n";
++  auto results = output(outdir / "results.csv");
++  results << "query_id,rank,id,distance\n";
++  for (size_t i = 0; i < nq; ++i) {
++    perquery << i << ',' << query_worker[i] << ',' << cpu_start[i] << ',' << cpu_end[i] << ',' << latency[i] << ','
++             << returned[i] << ',' << strict_query_hits[i] << ',' << stats[i].total_us << ',' << stats[i].n_ios << ','
++             << io_bytes[i] << ',' << io_requests[i] << ',' << stats[i].n_cmps << ',' << stats[i].n_hops << ','
++             << stats[i].cpu_us << ',' << stats[i].cpu_us2 << ',' << stats[i].io_us << ',' << stats[i].io_us1 << '\n';
++    for (size_t j = 0; j < k; ++j)
++      results << i << ',' << j << ',' << result_ids[i * k + j] << ',' << result_dists[i * k + j] << '\n';
++  }
++  perquery.close();
++  results.close();
++  unsigned sqpoll_rings = 0;
++  for (unsigned t = 0; t < threads; ++t)
++    sqpoll_rings += (ring_flags[t] & IORING_SETUP_SQPOLL) ? 1 : 0;
++  rusage total_usage{};
++  getrusage(RUSAGE_SELF, &total_usage);
++  auto summary = output(outdir / "summary.json");
++  summary << "{\n  \"system\": \"PipeANN\",\n  \"ring_mode\": " << quoted(mode_name)
++          << ",\n  \"sqpoll_worker_rings\": " << sqpoll_rings << ",\n  \"query_count\": " << nq
++          << ",\n  \"timing_query_count\": " << nq << ",\n  \"recall_query_count\": " << nq
++          << ",\n  \"threads\": " << threads << ",\n  \"observed_workers\": " << observed_workers
++          << ",\n  \"wall_search_seconds\": " << wall_seconds << ",\n  \"qps\": " << nq / wall_seconds
++          << ",\n  \"strict_recall_fraction\": " << strict_recall
++          << ",\n  \"upstream_tie_aware_recall_fraction\": " << tie_recall
++          << ",\n  \"search_process_cpu_seconds\": " << cpu_seconds(usage_end) - cpu_seconds(usage_begin)
++          << ",\n  \"total_process_cpu_seconds_at_summary\": " << cpu_seconds(total_usage)
++          << ",\n  \"max_rss_bytes_at_summary\": " << total_usage.ru_maxrss * 1024ULL
++          << ",\n  \"latency_us\": {\"mean\": " << std::accumulate(latency.begin(), latency.end(), 0.0) / nq
++          << ", \"p50\": " << quantile(latency, 0.5) << ", \"p99\": " << quantile(latency, 0.99)
++          << ", \"p99_9\": " << quantile(latency, 0.999)
++          << ", \"max\": " << *std::max_element(latency.begin(), latency.end())
++          << ", \"quantile_method\": \"linear (n-1)*p\"},\n  \"requested_bytes\": " << submitted_bytes
++          << ",\n  \"requested_io_count\": " << submitted_requests << ",\n  \"record_request_bytes\": " << read_size
++          << "\n}\n";
++  summary.close();
++  std::cout << "search done: ring_mode=" << mode_name << " threads=" << threads << " query_count=" << nq
++            << " qps=" << nq / wall_seconds << " strict_recall_fraction=" << strict_recall << " output=" << outdir
++            << '\n';
++  return 0;
++}
++
++int main(int argc, char **argv) {
++  try {
++    return run(argc, argv);
++  } catch (const std::exception &e) {
++    std::cerr << "native_pipeann_sweep: " << e.what() << '\n';
++    return 1;
++  }
++}

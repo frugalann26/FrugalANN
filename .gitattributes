@@ -1,0 +1,1 @@
+scripts/tests-frugalann/data/archive/** filter=lfs diff=lfs merge=lfs -text

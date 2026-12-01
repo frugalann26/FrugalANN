@@ -1,0 +1,164 @@
+--- a/include/deco_index.h
++++ b/include/deco_index.h
+@@ -183,6 +183,11 @@
+     // page size
+     _u64 GR_SECTOR_LEN = 4096;    // page size for graph-replicated layout
+ 
++    bool separate_vectors_ = false;
++    _u64 sep_vector_header_bytes_ = 4096;
++    _u64 sep_vector_read_bytes_ = 0;
++    _u64 io_scratch_stride_ = 4096;
++
+     // file id.
+     int index_fid = INF;
+     int gc_index_fid = INF;
+--- a/src/gorgeous/deco_index.cpp
++++ b/src/gorgeous/deco_index.cpp
+@@ -4,6 +4,8 @@
+ #include "logger.h"
+ #include "deco_index.h"
+ #include <malloc.h>
++#include <cstdlib>
++#include <stdexcept>
+ #include "percentile_stats.h"
+ 
+ #include <omp.h>
+@@ -84,8 +86,8 @@
+       // alloc space for the thread
+       DataScratch<T> scratch;
+       diskann::alloc_aligned((void **) &scratch.sector_scratch,
+-                              (_u64) MAX_N_SECTOR_READS * (_u64) GR_SECTOR_LEN,
+-                              GR_SECTOR_LEN);
++                              (_u64) MAX_N_SECTOR_READS * io_scratch_stride_,
++                              4096);
+       diskann::alloc_aligned(
+           (void **) &scratch.aligned_pq_coord_scratch,
+           (_u64) MAX_GRAPH_DEGREE * (_u64) MAX_PQ_CHUNKS * sizeof(_u8), 256);
+@@ -158,6 +160,9 @@
+ 
+   template<typename T>
+   void DecoIndex<T>::load_mem_emb(std::vector<unsigned>& tags, float mem_emb_use_ratio) {
++    if (separate_vectors_ && mem_emb_use_ratio != 0)
++      throw std::runtime_error(
++          "Sep reads its raw vectors from disk: set --mem_emb_use_ratio 0");
+     if (mem_emb_use_ratio == 0) {
+       return;
+     }
+@@ -354,6 +359,23 @@
+     }
+ 
+     this->data_dim = pq_file_dim;
++    const char *sep_file = std::getenv("FRUGALANN_SEP_VECTOR_FILE");
++    separate_vectors_ = sep_file != nullptr && *sep_file;
++    if (!separate_vectors_ || !use_graph_rep_index_ ||
++        metric != diskann::Metric::L2 || sizeof(T) != 4 ||
++        GR_SECTOR_LEN != 4096 || pq_file_dim * sizeof(T) != 16384)
++      throw std::runtime_error(
++          "Sep requires separate FP32 D4096 vectors and 4 KiB graph pages");
++    const char *header = std::getenv("FRUGALANN_SEP_VECTOR_HEADER_BYTES");
++    if (header)
++      sep_vector_header_bytes_ = std::stoull(header);
++    if (sep_vector_header_bytes_ % 4096 != 0)
++      throw std::runtime_error("Sep vector header must be 4 KiB aligned");
++    sep_vector_read_bytes_ = pq_file_dim * sizeof(T);
++    emb_fid = io_manager->open(sep_file, O_DIRECT | O_RDONLY | O_LARGEFILE);
++    io_scratch_stride_ = std::max(GR_SECTOR_LEN, sep_vector_read_bytes_);
++    std::cout << "Sep vector_file=" << sep_file
++              << " header_bytes=" << sep_vector_header_bytes_ << std::endl;
+     // will change later if we use PQ on disk or if we are using
+     // inner product without PQ
+     this->disk_bytes_per_point = this->data_dim * sizeof(T);
+--- a/src/gorgeous/index_search_dup_graph.cpp
++++ b/src/gorgeous/index_search_dup_graph.cpp
+@@ -257,10 +257,10 @@
+             auto fn = sec_buf2ftr[sector_buf];
+             const _u32 exact_id = fn->id;
+             // calculate exact distance for the target node
+-            compute_exact_dists_and_push(sector_buf, exact_id);
++            if (!separate_vectors_) compute_exact_dists_and_push(sector_buf, exact_id);
+             // expand some of the neighbors in page, record the node to expand.
+-            char *node_buf = sector_buf + emb_node_len + sizeof(unsigned) * (1 + n_gc_node_per_sector);
+-            unsigned *p_layout = (unsigned*)(sector_buf + emb_node_len);
++            char *node_buf = sector_buf + (separate_vectors_ ? 0 : emb_node_len) + sizeof(unsigned) * (1 + n_gc_node_per_sector);
++            unsigned *p_layout = (unsigned*)(sector_buf + (separate_vectors_ ? 0 : emb_node_len));
+             unsigned p_size = *(p_layout++);
+             for (unsigned j = 1; j < p_size; j++) {
+               if (node_in_mem_pos(p_layout[j]) == INF) {
+@@ -362,7 +362,7 @@
+               if (stats != nullptr) stats->n_hops++;
+               n_io_in_q += frontier.size() - ftr_id;
+               while(ftr_id < frontier.size()) {
+-                auto sector_buf = sector_scratch + sector_scratch_idx * GR_SECTOR_LEN;
++                auto sector_buf = sector_scratch + sector_scratch_idx * io_scratch_stride_;
+                 sector_scratch_idx = (sector_scratch_idx + 1) % MAX_N_SECTOR_READS;
+                 auto offset = (static_cast<_u64>(frontier[ftr_id]->pid)) * GR_SECTOR_LEN;
+                 offset += GR_SECTOR_LEN; // one page for metadata
+@@ -386,10 +386,13 @@
+         // deperated here!
+         frontier.clear();
+ 
++        if (separate_vectors_)
++          page_visited.clear();
+         // done traversal, start read exact embedding.
+         _u32 l_idx = 0;
+         _u32 embedding_search_L = (_u32)(cur_list_size * emb_search_ratio);
+         if (embedding_search_L < k_search) embedding_search_L = k_search;
++        embedding_search_L = std::min(embedding_search_L, cur_list_size);
+         while (l_idx < embedding_search_L) {
+           frontier_read_reqs.clear();
+           cached_id_bufs.clear();
+@@ -402,10 +405,10 @@
+               if (cached_emb_buf != nullptr) {
+                 cached_id_bufs.push_back(std::make_pair(retset[l_idx].id, cached_emb_buf));
+               } else {
+-                auto sector_buf = sector_scratch + sector_scratch_idx * GR_SECTOR_LEN;
++                auto sector_buf = sector_scratch + sector_scratch_idx * io_scratch_stride_;
+                 sector_scratch_idx = (sector_scratch_idx + 1) % MAX_N_SECTOR_READS;
+-                auto offset = (static_cast<_u64>(pid + 1)) * GR_SECTOR_LEN; // one page for metadata
+-                frontier_read_reqs.push_back(AlignedRead(offset, GR_SECTOR_LEN, sector_buf));
++                auto offset = sep_vector_header_bytes_ + static_cast<_u64>(pid) * sep_vector_read_bytes_;
++                frontier_read_reqs.push_back(AlignedRead(offset, sep_vector_read_bytes_, sector_buf));
+                 page_visited.insert(pid);
+                 sec_buf2pid.insert({sector_buf, pid});
+               }
+@@ -413,7 +416,7 @@
+           }
+           int n_ops = 0;
+           if (frontier_read_reqs.size() != 0) {
+-            n_ops = io_manager->submit_read_reqs(frontier_read_reqs, gc_index_fid, ctx);
++            n_ops = io_manager->submit_read_reqs(frontier_read_reqs, emb_fid, ctx);
+             if (stats != nullptr) {
+               stats-> n_emb_ios += n_ops;
+             }
+--- a/tests/search_disk_index.cpp
++++ b/tests/search_disk_index.cpp
+@@ -4,6 +4,8 @@
+ #include <atomic>
+ #include <cstring>
+ #include <iomanip>
++#include <fstream>
++#include <stdexcept>
+ #include <omp.h>
+ #include <pq_flash_index.h>
+ #include <set>
+@@ -341,6 +343,20 @@
+       diskann::cout << std::setw(10) << recall << std::endl;
+     } else
+       diskann::cout << std::endl;
++    const char* stats_path = std::getenv("FRUGALANN_STATS_FILE");
++    if (stats_path && *stats_path) {
++      if (Lvec.size() != 1)
++        throw std::runtime_error("FRUGALANN_STATS_FILE needs one L");
++      std::ofstream diag(stats_path);
++      if (!diag)
++        throw std::runtime_error("Cannot open the stats output");
++      diag << "query_id,graph_requests,original_requests,latency_us\n";
++      for (size_t q = 0; q < query_num; ++q)
++        diag << q << ',' << stats[q].n_ios << ',' << stats[q].n_emb_ios << ','
++             << stats[q].total_us << '\n';
++      if (!diag)
++        throw std::runtime_error("Writing the stats failed");
++    }
+     delete[] stats;
+   }
+ 

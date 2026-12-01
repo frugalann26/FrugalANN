@@ -1,0 +1,49 @@
+--- a/src/gorgeous/index_search_dup_graph.cpp
++++ b/src/gorgeous/index_search_dup_graph.cpp
+@@ -1,6 +1,9 @@
+ #include <immintrin.h>
+ #include <cstdlib>
+ #include <cstring>
++#include <fstream>
++#include <mutex>
++#include <stdexcept>
+ #include "logger.h"
+ #include "percentile_stats.h"
+ #include "deco_index.h"
+@@ -39,6 +42,13 @@
+ 
+     uint32_t query_dim = metric == diskann::Metric::INNER_PRODUCT ? this-> data_dim - 1: this-> data_dim;
+ 
++    const char *trace_path = std::getenv("FRUGALANN_POOL_FILE");
++    if (!trace_path || !*trace_path)
++      throw std::runtime_error("FRUGALANN_POOL_FILE is required");
++    std::ofstream trace(trace_path, std::ios::binary);
++    if (!trace)
++      throw std::runtime_error("Cannot open the pool output");
++    std::mutex trace_mutex;
+     // atomic pointer to query.
+     std::atomic_int cur_task = 0;
+     // parallel for
+@@ -393,6 +403,22 @@
+ 
+         if (separate_vectors_)
+           page_visited.clear();
++        {
++          const uint32_t              q = static_cast<uint32_t>(task_id);
++          const uint32_t              n = cur_list_size;
++          std::lock_guard<std::mutex> lock(trace_mutex);
++          trace.write(reinterpret_cast<const char *>(&q), sizeof(q));
++          trace.write(reinterpret_cast<const char *>(&n), sizeof(n));
++          for (uint32_t i = 0; i < n; ++i) {
++            const uint32_t id = retset[i].id;
++            const float    distance = retset[i].distance;
++            trace.write(reinterpret_cast<const char *>(&id), sizeof(id));
++            trace.write(reinterpret_cast<const char *>(&distance),
++                        sizeof(distance));
++          }
++          if (!trace)
++            throw std::runtime_error("Writing the pool failed");
++        }
+         // done traversal, start read exact embedding.
+         _u32 l_idx = 0;
+         _u32 embedding_search_L = (_u32)(cur_list_size * emb_search_ratio);

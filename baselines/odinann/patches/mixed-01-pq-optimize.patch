@@ -1,0 +1,301 @@
+--- /dev/null
++++ b/include/adc_alltoall.h
+@@ -0,0 +1,139 @@
++#pragma once
++
++#include <immintrin.h>
++#include <sys/mman.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++namespace adc {
++
++  struct AlltoallCube {
++    float *data = nullptr;
++    uint64_t n_chunks = 0;
++    uint64_t bytes = 0;
++    int thp_rc = -2;
++
++    static constexpr uint64_t kHugePage = 2ull << 20;
++
++    AlltoallCube() = default;
++    AlltoallCube(const AlltoallCube &) = delete;
++    AlltoallCube &operator=(const AlltoallCube &) = delete;
++    AlltoallCube(AlltoallCube &&o) noexcept {
++      *this = std::move(o);
++    }
++    AlltoallCube &operator=(AlltoallCube &&o) noexcept {
++      if (this != &o) {
++        release();
++        data = o.data;
++        n_chunks = o.n_chunks;
++        bytes = o.bytes;
++        thp_rc = o.thp_rc;
++        o.data = nullptr;
++        o.n_chunks = o.bytes = 0;
++        o.thp_rc = -2;
++      }
++      return *this;
++    }
++    ~AlltoallCube() {
++      release();
++    }
++    void release() {
++      if (data != nullptr)
++        std::free(data);
++      data = nullptr;
++    }
++
++    bool build(const float *all_to_all, uint64_t nch, bool huge_pages) {
++      release();
++      n_chunks = nch;
++      bytes = nch * 256 * 256 * sizeof(float);
++      const uint64_t alloc = (bytes + kHugePage - 1) & ~(kHugePage - 1);
++      data = static_cast<float *>(std::aligned_alloc(kHugePage, alloc));
++      if (data == nullptr)
++        return false;
++      thp_rc = huge_pages ? madvise(data, alloc, MADV_HUGEPAGE) : -2;
++      for (uint64_t c = 0; c < nch; ++c) {
++        float *plane = data + c * 65536;
++        for (uint64_t a = 0; a < 256; ++a) {
++          const float *src = all_to_all + a * 256 * nch + c;
++          float *row = plane + a * 256;
++          for (uint64_t b = 0; b < 256; ++b)
++            row[b] = src[b * nch];
++        }
++      }
++      return true;
++    }
++
++    const float *row(uint64_t chunk, uint8_t source_code) const {
++      return data + (chunk * 256 + source_code) * 256;
++    }
++  };
++
++#ifdef __AVX512F__
++  template<uint64_t G, uint64_t PF>
++  inline void alltoall_simd16_grouped(const uint8_t *codes, const uint64_t n, const uint64_t nch,
++                                      const AlltoallCube &cube, const uint8_t *src, float *out) {
++    static_assert(G % 4 == 0, "group must be a multiple of 4 chunks");
++    const __m512i lane = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
++    const __m512i vnch = _mm512_set1_epi32((int) nch);
++    const __m512i low8 = _mm512_set1_epi32(0xFF);
++    const float *const base = cube.data;
++    memset(out, 0, n * sizeof(float));
++    if (n == 0)
++      return;
++    if constexpr (PF > 0) {
++      for (uint64_t c = 0; c < std::min<uint64_t>(nch, PF * G); ++c) {
++        const char *r = reinterpret_cast<const char *>(base + (c * 256 + src[c]) * 256);
++        for (uint64_t o = 0; o < 1024; o += 64)
++          _mm_prefetch(r + o, _MM_HINT_T0);
++      }
++    }
++    for (uint64_t c0 = 0; c0 < nch; c0 += G) {
++      const uint64_t c1 = std::min<uint64_t>(nch, c0 + G);
++      const uint64_t c4 = c0 + ((c1 - c0) & ~uint64_t(3));
++      if constexpr (PF > 0) {
++        const uint64_t f0 = c0 + PF * G, f1 = std::min<uint64_t>(nch, f0 + G);
++        for (uint64_t c = f0; c < f1; ++c) {
++          const char *r = reinterpret_cast<const char *>(base + (c * 256 + src[c]) * 256);
++          for (uint64_t o = 0; o < 1024; o += 64)
++            _mm_prefetch(r + o, _MM_HINT_T0);
++        }
++      }
++      for (uint64_t p0 = 0; p0 < n; p0 += 16) {
++        const uint64_t rem = n - p0;
++        const __mmask16 m = rem >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << rem) - 1u);
++        const __m512i prow = _mm512_mullo_epi32(_mm512_add_epi32(lane, _mm512_set1_epi32((int) p0)), vnch);
++        __m512 acc = _mm512_maskz_loadu_ps(m, out + p0);
++        uint64_t c = c0;
++        for (; c < c4; c += 4) {
++          const __m512i w = _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), m,
++                                                        _mm512_add_epi32(prow, _mm512_set1_epi32((int) c)), codes, 1);
++          const float *t0 = base + ((c + 0) * 256 + src[c + 0]) * 256;
++          const float *t1 = base + ((c + 1) * 256 + src[c + 1]) * 256;
++          const float *t2 = base + ((c + 2) * 256 + src[c + 2]) * 256;
++          const float *t3 = base + ((c + 3) * 256 + src[c + 3]) * 256;
++          const __m512i i0 = _mm512_and_si512(w, low8);
++          const __m512i i1 = _mm512_and_si512(_mm512_srli_epi32(w, 8), low8);
++          const __m512i i2 = _mm512_and_si512(_mm512_srli_epi32(w, 16), low8);
++          const __m512i i3 = _mm512_srli_epi32(w, 24);
++          acc = _mm512_add_ps(acc, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, i0, t0, 4));
++          acc = _mm512_add_ps(acc, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, i1, t1, 4));
++          acc = _mm512_add_ps(acc, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, i2, t2, 4));
++          acc = _mm512_add_ps(acc, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, i3, t3, 4));
++        }
++        for (; c < c1; ++c) {
++          const __m512i w = _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), m,
++                                                        _mm512_add_epi32(prow, _mm512_set1_epi32((int) c)), codes, 1);
++          const float *t = base + (c * 256 + src[c]) * 256;
++          acc = _mm512_add_ps(acc, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, _mm512_and_si512(w, low8), t, 4));
++        }
++        _mm512_mask_storeu_ps(out + p0, m, acc);
++      }
++    }
++  }
++#endif
++
++}  // namespace adc
+--- /dev/null
++++ b/include/adc_kernels.h
+@@ -0,0 +1,56 @@
++#pragma once
++
++#include <immintrin.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++
++#ifndef __AVX512F__
++#error "the routing PQ kernels need AVX-512F"
++#endif
++
++namespace adc {
++
++  template<uint64_t G>
++  inline void lookup_simd16_grouped(const uint8_t *codes, const uint64_t n, const uint64_t nch, const float *T,
++                                    float *out) {
++    static_assert(G % 4 == 0, "group must be a multiple of 4 chunks");
++    const __m512i lane = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
++    const __m512i vnch = _mm512_set1_epi32((int) nch);
++    const __m512i low8 = _mm512_set1_epi32(0xFF);
++    memset(out, 0, n * sizeof(float));
++    for (uint64_t c0 = 0; c0 < nch; c0 += G) {
++      const uint64_t c1 = std::min<uint64_t>(nch, c0 + G);
++      const uint64_t c4 = c0 + ((c1 - c0) & ~uint64_t(3));
++      for (uint64_t p0 = 0; p0 < n; p0 += 16) {
++        const uint64_t rem = n - p0;
++        const __mmask16 m = rem >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << rem) - 1u);
++        const __m512i row = _mm512_mullo_epi32(_mm512_add_epi32(lane, _mm512_set1_epi32((int) p0)), vnch);
++        __m512 acc = _mm512_maskz_loadu_ps(m, out + p0);
++        uint64_t c = c0;
++        for (; c < c4; c += 4) {
++          const __m512i w = _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), m,
++                                                        _mm512_add_epi32(row, _mm512_set1_epi32((int) c)), codes, 1);
++          const float *t = T + 256 * c;
++          const __m512i i0 = _mm512_and_si512(w, low8);
++          const __m512i i1 = _mm512_and_si512(_mm512_srli_epi32(w, 8), low8);
++          const __m512i i2 = _mm512_and_si512(_mm512_srli_epi32(w, 16), low8);
++          const __m512i i3 = _mm512_srli_epi32(w, 24);
++          acc = _mm512_add_ps(acc, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, i0, t, 4));
++          acc = _mm512_add_ps(acc, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, i1, t + 256, 4));
++          acc = _mm512_add_ps(acc, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, i2, t + 512, 4));
++          acc = _mm512_add_ps(acc, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, i3, t + 768, 4));
++        }
++        for (; c < c1; ++c) {
++          const __m512i w = _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), m,
++                                                        _mm512_add_epi32(row, _mm512_set1_epi32((int) c)), codes, 1);
++          acc = _mm512_add_ps(
++              acc, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, _mm512_and_si512(w, low8), T + 256 * c, 4));
++        }
++        _mm512_mask_storeu_ps(out + p0, m, acc);
++      }
++    }
++  }
++
++}  // namespace adc
+--- a/include/nbr/pq_nbr.h
++++ b/include/nbr/pq_nbr.h
+@@ -11,6 +11,15 @@
+ #include "utils/kmeans_utils.h"
+ #include "utils/cached_io.h"
+ 
++#ifdef PIPEANN_PQ_OPTIMIZE
++#include <immintrin.h>
++#include <sys/mman.h>
++#include <atomic>
++#include <fstream>
++#include "adc_kernels.h"
++#include "adc_alltoall.h"
++#endif
++
+ namespace pipeann {
+   template<typename T>
+   class PQNeighbor : public AbstractNeighbor<T> {
+@@ -43,6 +52,9 @@
+                this->data.data() + rev_id_map.find(i) * this->pq_table.n_chunks, this->pq_table.n_chunks);
+       }
+       pq_nbr_handler->pq_table = std::move(this->pq_table);
++#ifdef PIPEANN_PQ_OPTIMIZE
++      pq_nbr_handler->cube_ = std::move(this->cube_);
++#endif
+       pq_nbr_handler->npoints = new_npoints;
+       return abs_nbr_handler;
+     }
+@@ -65,8 +77,13 @@
+     void compute_dists(QueryBuffer *query_buf, const uint32_t *ids, const uint64_t n_ids) {
+       pq_mu.lock_shared();
+       aggregate_coords(ids, n_ids, this->data.data(), pq_table.n_chunks, query_buf->nbr_vec_scratch);
++#ifdef PIPEANN_PQ_OPTIMIZE
++      adc::lookup_simd16_grouped<16>(query_buf->nbr_vec_scratch, n_ids, pq_table.n_chunks, query_buf->nbr_ctx_scratch,
++                                     query_buf->aligned_dist_scratch);
++#else
+       pq_dist_lookup(query_buf->nbr_vec_scratch, n_ids, pq_table.n_chunks, query_buf->nbr_ctx_scratch,
+                      query_buf->aligned_dist_scratch);
++#endif
+       pq_mu.unlock_shared();
+     }
+ 
+@@ -77,7 +94,15 @@
+       // aggregate PQ coords into scratch
+       aggregate_coords(ids, n_ids, this->data.data(), pq_table.n_chunks, aligned_scratch);
+       // compute distances
++#ifdef PIPEANN_PQ_OPTIMIZE
++      if (cube_.data != nullptr && pq_table.n_chunks % 4 == 0) {
++        adc::alltoall_simd16_grouped<16, 0>(aligned_scratch, n_ids, pq_table.n_chunks, cube_, src_ptr, dists_out);
++      } else {
++        this->pq_table.compute_distances_alltoall(src_ptr, aligned_scratch, dists_out, n_ids);
++      }
++#else
+       this->pq_table.compute_distances_alltoall(src_ptr, aligned_scratch, dists_out, n_ids);
++#endif
+       pq_mu.unlock_shared();
+     }
+ 
+@@ -100,6 +125,15 @@
+ 
+       pq_table.load_pq_centroid_bin(pq_table_bin.c_str(), nchunks_u64, pq_pivots_offset);
+       this->npoints = npts_u64;
++#ifdef PIPEANN_PQ_OPTIMIZE
++      if (!cube_.build(pq_table.all_to_all_dists, pq_table.n_chunks, false)) {
++        LOG(ERROR) << "PQ optimize: allocation of the " << pq_table.n_chunks * 256 * 256 * sizeof(float)
++                   << " B delta-prune table failed";
++        crash();
++      }
++      LOG(INFO) << "PQ optimize: delta-prune table [chunk][source][destination] bytes=" << cube_.bytes
++                << " THP advice rc=" << cube_.thp_rc;
++#endif
+     }
+ 
+     void save(const char *index_prefix) {
+@@ -159,7 +193,11 @@
+       {
+         pq_mu.lock();
+         if (this->data.size() < pq_offset + pq_table.n_chunks) {
++#ifdef PIPEANN_PQ_OPTIMIZE
++          grow_code_array(1.5 * (pq_offset + pq_table.n_chunks));
++#else
+           this->data.resize(1.5 * (pq_offset + pq_table.n_chunks));
++#endif
+         }
+         memcpy(this->data.data() + pq_offset, pq_coords.data(), pq_table.n_chunks);
+         this->npoints = std::max(this->npoints, (uint64_t) (loc + 1));
+@@ -183,6 +221,13 @@
+     pipeann::ReaderOptSharedMutex pq_mu;
+     std::vector<uint8_t> data;
+     FixedChunkPQTable<T> pq_table;
++#ifdef PIPEANN_PQ_OPTIMIZE
++    adc::AlltoallCube cube_;
++    void grow_code_array(uint64_t new_size) {
++      this->data.resize(new_size);
++      LOG(INFO) << "PQ code array grows to " << new_size << " bytes";
++    }
++#endif
+ 
+     // The gather below is one random DRAM access per id into the multi-GB
+     // compressed array; without prefetch each iteration stalls on the miss.

@@ -1,0 +1,993 @@
+--- /dev/null
++++ b/growth_core.h
+@@ -0,0 +1,641 @@
++#pragma once
++#include <fcntl.h>
++#include <omp.h>
++#include <sys/resource.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <sys/sysmacros.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <functional>
++#include <iostream>
++#include <memory>
++#include <mutex>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace growth {
++
++  using Clock = std::chrono::steady_clock;
++  inline double us_since(Clock::time_point t0, Clock::time_point t) {
++    return std::chrono::duration<double, std::micro>(t - t0).count();
++  }
++  inline void need(bool ok, const std::string &why) {
++    if (!ok)
++      throw std::runtime_error(why);
++  }
++  inline std::string proc_text(const char *path) {
++    std::ifstream in(path);
++    std::stringstream s;
++    s << in.rdbuf();
++    return s.str();
++  }
++  inline uint64_t status_kb(const std::string &status, const char *key) {
++    const size_t p = status.find(key);
++    if (p == std::string::npos)
++      return 0;
++    return std::strtoull(status.c_str() + p + std::strlen(key), nullptr, 10);
++  }
++  inline uint64_t process_rss_kb() {
++    return status_kb(proc_text("/proc/self/status"), "VmRSS:");
++  }
++
++  struct PlanEntry {
++    bool omp = false;
++    uint32_t insert = 0, search = 0xffffffffu;
++    std::string text = "std:all:all";
++  };
++  inline const std::vector<PlanEntry> &plan() {
++    static const std::vector<PlanEntry> entries = [] {
++      std::vector<PlanEntry> out;
++      const char *env = std::getenv("GROWTH_PLAN");
++      if (env == nullptr || *env == 0)
++        return out;
++      std::istringstream all(env);
++      std::string item;
++      while (std::getline(all, item, ',')) {
++        PlanEntry e;
++        e.text = item;
++        const size_t a = item.find(':'), b = item.find(':', a == std::string::npos ? 0 : a + 1);
++        need(a != std::string::npos && b != std::string::npos, "GROWTH_PLAN entry " + item);
++        const std::string w = item.substr(0, a);
++        need(w == "std" || w == "omp", "GROWTH_PLAN workers " + item);
++        e.omp = w == "omp";
++        e.insert = uint32_t(std::stoul(item.substr(a + 1, b - a - 1)));
++        e.search = uint32_t(std::stoul(item.substr(b + 1)));
++        need(e.insert >= 1, "GROWTH_PLAN insert threads " + item);
++        out.push_back(e);
++      }
++      return out;
++    }();
++    return entries;
++  }
++  inline PlanEntry plan_of(uint64_t step) {
++    const auto &p = plan();
++    if (p.empty())
++      return PlanEntry();
++    return p[std::min<uint64_t>(step, p.size()) - 1];
++  }
++  inline double thread_cpu_us() {
++    timespec t{};
++    ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
++    return double(t.tv_sec) * 1e6 + double(t.tv_nsec) / 1e3;
++  }
++
++  class RowSource {
++   public:
++    RowSource(const std::string &path, uint64_t header_bytes, uint32_t dim)
++        : path_(path), header_(header_bytes), dim_(dim) {
++      fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
++      need(fd_ >= 0, "open source " + path);
++      struct stat st {};
++      need(::fstat(fd_, &st) == 0, "stat source " + path);
++      bytes_ = uint64_t(st.st_size);
++    }
++    ~RowSource() {
++      if (fd_ >= 0)
++        ::close(fd_);
++    }
++    RowSource(const RowSource &) = delete;
++    RowSource &operator=(const RowSource &) = delete;
++    uint64_t rows_available() const {
++      return bytes_ < header_ ? 0 : (bytes_ - header_) / (uint64_t(dim_) * 4);
++    }
++    uint32_t dim() const {
++      return dim_;
++    }
++    void read(uint64_t first, uint64_t count, float *dst) const {
++      need(first + count <= rows_available(), "source rows out of range");
++      const uint64_t off = header_ + first * uint64_t(dim_) * 4, len = count * uint64_t(dim_) * 4;
++      uint64_t done = 0;
++      while (done < len) {
++        const ssize_t got = ::pread(fd_, reinterpret_cast<char *>(dst) + done, len - done, off_t(off + done));
++        if (got < 0 && errno == EINTR)
++          continue;
++        need(got > 0, "pread source " + path_);
++        done += uint64_t(got);
++      }
++    }
++
++   private:
++    std::string path_;
++    int fd_ = -1;
++    uint64_t header_ = 0, bytes_ = 0;
++    uint32_t dim_ = 0;
++  };
++
++  class Barrier {
++   public:
++    explicit Barrier(size_t n) : n_(n) {
++    }
++    void wait() {
++      std::unique_lock<std::mutex> lk(mu_);
++      const uint64_t gen = gen_;
++      if (++count_ == n_) {
++        count_ = 0;
++        ++gen_;
++        cv_.notify_all();
++        return;
++      }
++      cv_.wait(lk, [&] { return gen != gen_; });
++    }
++
++   private:
++    std::mutex mu_;
++    std::condition_variable cv_;
++    size_t n_, count_ = 0;
++    uint64_t gen_ = 0;
++  };
++
++  class WorkerPool {
++   public:
++    using ItemFn = std::function<void(uint32_t, uint64_t)>;
++    using ThreadFn = std::function<void(uint32_t)>;
++    WorkerPool(uint32_t n, ThreadFn init, ThreadFn fini)
++        : n_(n), init_(std::move(init)), fini_(std::move(fini)), std_(n + 1) {
++      need(n >= 1, "worker pool size");
++      for (uint32_t w = 0; w < n; ++w)
++        std_.threads.emplace_back([this, w] { worker(w, std_); });
++    }
++    ~WorkerPool() {
++      quit_ = true;
++      std_.start.wait();
++      for (auto &t : std_.threads)
++        t.join();
++      if (omp_) {
++        omp_->start.wait();
++        omp_->threads[0].join();
++      }
++    }
++    WorkerPool(const WorkerPool &) = delete;
++    WorkerPool &operator=(const WorkerPool &) = delete;
++    uint32_t size() const {
++      return n_;
++    }
++    void parallel_for(uint64_t n, const ItemFn &fn, const std::atomic<bool> *stop = nullptr,
++                      uint32_t active = 0xffffffffu, bool omp_team = false) {
++      if (omp_team && !omp_) {
++        omp_ = std::make_unique<Set>(n_ + 1);
++        omp_->threads.emplace_back([this] {
++          omp_set_dynamic(0);
++#pragma omp parallel num_threads(int(n_))
++          {
++            if (omp_get_num_threads() != int(n_)) {
++              std::fprintf(stderr, "growth: OpenMP team of %d instead of %u\n", omp_get_num_threads(), n_);
++              std::abort();
++            }
++            worker(uint32_t(omp_get_thread_num()), *omp_);
++          }
++        });
++      }
++      Set &set = omp_team ? *omp_ : std_;
++      job_ = &fn;
++      job_n_ = n;
++      stop_ = stop;
++      active_ = active;
++      cursor_ = 0;
++      set.start.wait();
++      set.finish.wait();
++      job_ = nullptr;
++      stop_ = nullptr;
++      std::lock_guard<std::mutex> lk(emu_);
++      if (!error_.empty()) {
++        const std::string e = error_;
++        error_.clear();
++        throw std::runtime_error(e);
++      }
++    }
++
++   private:
++    struct Set {
++      Barrier start, finish;
++      std::vector<std::thread> threads;
++      explicit Set(size_t parties) : start(parties), finish(parties) {
++      }
++    };
++    void worker(uint32_t w, Set &set) {
++      try {
++        if (init_)
++          init_(w);
++      } catch (const std::exception &e) {
++        record(e.what());
++      }
++      while (true) {
++        set.start.wait();
++        if (quit_)
++          break;
++        uint64_t i;
++        while (w < active_ && (stop_ == nullptr || !stop_->load()) && (i = cursor_.fetch_add(1)) < job_n_) {
++          try {
++            (*job_)(w, i);
++          } catch (const std::exception &e) {
++            record(e.what());
++          }
++        }
++        set.finish.wait();
++      }
++      try {
++        if (fini_)
++          fini_(w);
++      } catch (const std::exception &e) {
++        record(e.what());
++      }
++    }
++    void record(const char *what) {
++      std::lock_guard<std::mutex> lk(emu_);
++      if (error_.empty())
++        error_ = what;
++    }
++    uint32_t n_;
++    ThreadFn init_, fini_;
++    Set std_;
++    std::unique_ptr<Set> omp_;
++    bool quit_ = false;
++    const ItemFn *job_ = nullptr;
++    uint64_t job_n_ = 0;
++    uint32_t active_ = 0xffffffffu;
++    const std::atomic<bool> *stop_ = nullptr;
++    std::atomic<uint64_t> cursor_{0};
++    std::mutex emu_;
++    std::string error_;
++  };
++
++  struct InsertRec {
++    uint64_t row;
++    uint32_t id;
++    uint32_t thread;
++    double start_us, latency_us;
++  };
++  static_assert(sizeof(InsertRec) == 32, "InsertRec layout");
++
++  class InsertRunner {
++   public:
++    using Fn = std::function<uint32_t(const float *, uint64_t, uint32_t)>;
++    InsertRunner(const RowSource &src, WorkerPool &pool, uint64_t chunk_rows, Clock::time_point t0)
++        : src_(src), pool_(pool), chunk_(chunk_rows), t0_(t0) {
++      need(chunk_rows >= 1, "chunk size");
++      for (auto &b : buf_)
++        b.resize(size_t(chunk_rows) * src.dim());
++    }
++    std::vector<InsertRec> run(uint64_t begin, uint64_t end, const Fn &insert) {
++      std::vector<std::vector<InsertRec>> per(pool_.size());
++      const uint64_t step = ++steps_;
++      const PlanEntry entry = plan_of(step);
++      struct ThreadTime {
++        double wall_us = 0, cpu_us = 0;
++        uint64_t inserts = 0;
++        long tid = 0;
++        char pad[32];
++      };
++      std::vector<ThreadTime> tt(pool_.size());
++      const char *diag_dir = std::getenv("GROWTH_DIAG_DIR");
++      rusage ru0{};
++      ::getrusage(RUSAGE_SELF, &ru0);
++      if (!plan().empty() || diag_dir != nullptr)
++        std::cout << "GROWTH_DIAG step=" << step << " plan=" << entry.text << " rows=" << (end - begin)
++                  << " pid=" << ::getpid() << std::endl;
++      const uint64_t nchunks = end > begin ? (end - begin + chunk_ - 1) / chunk_ : 0;
++      std::vector<uint8_t> loaded(nchunks, 0), released(nchunks, 0);
++      std::mutex mu;
++      std::condition_variable cv;
++      std::string load_error;
++      std::atomic<bool> abort{false};
++      std::thread loader([&] {
++        try {
++          for (uint64_t k = 0; k < nchunks; ++k) {
++            if (k >= 2) {
++              std::unique_lock<std::mutex> lk(mu);
++              cv.wait(lk, [&] { return released[k - 2] != 0; });
++            }
++            if (abort.load())
++              break;
++            const uint64_t first = begin + k * chunk_, rows = std::min<uint64_t>(chunk_, end - first);
++            src_.read(first, rows, buf_[k % 2].data());
++            {
++              std::lock_guard<std::mutex> lk(mu);
++              loaded[k] = 1;
++            }
++            cv.notify_all();
++          }
++        } catch (const std::exception &e) {
++          std::lock_guard<std::mutex> lk(mu);
++          load_error = e.what();
++          for (auto &l : loaded)
++            if (!l)
++              l = 2;
++          cv.notify_all();
++        }
++      });
++      std::string error;
++      for (uint64_t k = 0; k < nchunks; ++k) {
++        {
++          std::unique_lock<std::mutex> lk(mu);
++          cv.wait(lk, [&] { return loaded[k] != 0; });
++          if (loaded[k] == 2) {
++            error = "loader: " + load_error;
++            break;
++          }
++        }
++        const float *base = buf_[k % 2].data();
++        const uint64_t first = begin + k * chunk_, rows = std::min<uint64_t>(chunk_, end - first);
++        const WorkerPool::ItemFn fn = [&](uint32_t w, uint64_t i) {
++          const double c0 = thread_cpu_us();
++          const auto a = Clock::now();
++          const uint32_t id = insert(base + size_t(i) * src_.dim(), first + i, w);
++          const auto b = Clock::now();
++          per[w].push_back(InsertRec{first + i, id, w, us_since(t0_, a), us_since(a, b)});
++          ThreadTime &x = tt[w];
++          x.wall_us += us_since(a, b);
++          x.cpu_us += thread_cpu_us() - c0;
++          ++x.inserts;
++          if (x.tid == 0)
++            x.tid = long(::syscall(SYS_gettid));
++        };
++        try {
++          pool_.parallel_for(rows, fn, nullptr, entry.insert == 0 ? 0xffffffffu : entry.insert, entry.omp);
++        } catch (const std::exception &e) {
++          error = e.what();
++        }
++        {
++          std::lock_guard<std::mutex> lk(mu);
++          released[k] = 1;
++        }
++        cv.notify_all();
++        if (!error.empty())
++          break;
++      }
++      abort = true;
++      {
++        std::lock_guard<std::mutex> lk(mu);
++        for (auto &r : released)
++          r = 1;
++      }
++      cv.notify_all();
++      loader.join();
++      need(error.empty(), "insert failed: " + error);
++      if (diag_dir != nullptr) {
++        const std::string dir = diag_dir;
++        const bool fresh = ::access((dir + "/threads.tsv").c_str(), F_OK) != 0;
++        std::ofstream t(dir + "/threads.tsv", std::ios::app), p(dir + "/phases.jsonl", std::ios::app);
++        if (fresh)
++          t << "step\tplan\tworker\ttid\tinserts\twall_us\tcpu_us\n";
++        for (size_t w = 0; w < tt.size(); ++w)
++          if (tt[w].inserts)
++            t << step << '\t' << entry.text << '\t' << w << '\t' << tt[w].tid << '\t' << tt[w].inserts << '\t'
++              << uint64_t(tt[w].wall_us) << '\t' << uint64_t(tt[w].cpu_us) << '\n';
++        rusage ru1{};
++        ::getrusage(RUSAGE_SELF, &ru1);
++        const auto usec = [](const timeval &v) { return double(v.tv_sec) * 1e6 + double(v.tv_usec); };
++        p << "{\"step\":" << step << ",\"plan\":\"" << entry.text << "\",\"rows\":" << (end - begin)
++          << ",\"process_user_us\":" << uint64_t(usec(ru1.ru_utime) - usec(ru0.ru_utime))
++          << ",\"process_system_us\":" << uint64_t(usec(ru1.ru_stime) - usec(ru0.ru_stime)) << "}\n";
++        need(t.good() && p.good(), "write diagnosis files");
++      }
++      std::vector<InsertRec> all;
++      for (auto &p : per)
++        all.insert(all.end(), p.begin(), p.end());
++      return all;
++    }
++
++   private:
++    const RowSource &src_;
++    WorkerPool &pool_;
++    uint64_t chunk_;
++    Clock::time_point t0_;
++    uint64_t steps_ = 0;
++    std::vector<float> buf_[2];
++  };
++
++  struct QueryRec {
++    uint32_t row, worker;
++    double start_us, latency_us;
++    uint64_t count_start;
++    uint32_t nret;
++    uint32_t fail;
++    uint32_t ret[10];
++  };
++  struct Window {
++    uint64_t sequence = 0, step = 0, L = 0, n_before = 0, n_after = 0, rss_kb = 0;
++    double start_us = 0, end_us = 0;
++    std::vector<QueryRec> queries;
++  };
++  struct SearchOut {
++    uint32_t nret = 0;
++    uint32_t ids[10] = {0};
++    bool fail = false;
++  };
++
++  inline std::vector<Window> run_windows(WorkerPool &pool, const std::vector<uint32_t> &rows, uint64_t L,
++                                         uint32_t gap_ms, uint32_t think_ms, uint64_t step, uint64_t first_sequence,
++                                         const std::atomic<bool> &stop,
++                                         const std::function<SearchOut(uint32_t, uint32_t)> &search,
++                                         const std::function<uint64_t()> &count, Clock::time_point t0) {
++    std::vector<Window> windows;
++    std::vector<std::vector<QueryRec>> per(pool.size());
++    uint64_t seq = first_sequence;
++    const PlanEntry entry = plan_of(step);
++    while (entry.search == 0 && !stop.load())
++      std::this_thread::sleep_for(std::chrono::milliseconds(10));
++    while (!stop.load()) {
++      Window win;
++      win.sequence = seq++;
++      win.step = step;
++      win.L = L;
++      win.n_before = count();
++      for (auto &p : per)
++        p.clear();
++      win.start_us = us_since(t0, Clock::now());
++      const WorkerPool::ItemFn fn = [&](uint32_t w, uint64_t i) {
++        QueryRec q{};
++        q.row = rows[i];
++        q.worker = w;
++        q.count_start = count();
++        const auto a = Clock::now();
++        const SearchOut o = search(w, q.row);
++        const auto b = Clock::now();
++        q.start_us = us_since(t0, a);
++        q.latency_us = us_since(a, b);
++        q.nret = o.nret;
++        q.fail = o.fail ? 1 : 0;
++        for (uint32_t k = 0; k < 10; ++k)
++          q.ret[k] = k < o.nret ? o.ids[k] : 0xffffffffu;
++        per[w].push_back(q);
++        if (think_ms != 0)
++          std::this_thread::sleep_for(std::chrono::milliseconds(think_ms));
++      };
++      pool.parallel_for(rows.size(), fn, &stop, entry.search, entry.omp);
++      win.end_us = us_since(t0, Clock::now());
++      win.n_after = count();
++      win.rss_kb = process_rss_kb();
++      for (auto &p : per)
++        win.queries.insert(win.queries.end(), p.begin(), p.end());
++      if (!win.queries.empty())
++        windows.push_back(std::move(win));
++      for (uint32_t slept = 0; slept < gap_ms && !stop.load(); slept += 10)
++        std::this_thread::sleep_for(std::chrono::milliseconds(10));
++    }
++    return windows;
++  }
++
++  inline void append_windows(const std::string &dir, const std::vector<Window> &windows) {
++    const std::string lat = dir + "/search_latency.bin", det = dir + "/search_queries.bin", tsv = dir + "/windows.tsv";
++    const bool fresh = ::access(lat.c_str(), F_OK) != 0;
++    std::ofstream a(lat, std::ios::binary | std::ios::app), b(det, std::ios::binary | std::ios::app),
++        t(tsv, std::ios::app);
++    if (fresh) {
++      a.write("PGLAT001", 8);
++      t << "window\tstep\tstart_us\tend_us\tcount_start\tcount_end\tqueries\trss_kb\n";
++    }
++    for (const Window &w : windows) {
++      t << w.sequence << '\t' << w.step << '\t' << uint64_t(w.start_us) << '\t' << uint64_t(w.end_us) << '\t'
++        << w.n_before << '\t' << w.n_after << '\t' << w.queries.size() << '\t' << w.rss_kb << '\n';
++      const uint64_t h[6] = {w.sequence, w.step, w.L, w.n_before, w.n_after, uint64_t(w.queries.size())};
++      a.write(reinterpret_cast<const char *>(h), sizeof h);
++      a.write(reinterpret_cast<const char *>(&w.start_us), 8);
++      a.write(reinterpret_cast<const char *>(&w.end_us), 8);
++      for (const QueryRec &q : w.queries) {
++        const double ms = q.latency_us / 1000.0;
++        a.write(reinterpret_cast<const char *>(&ms), 8);
++      }
++      const uint64_t g[2] = {w.sequence, uint64_t(w.queries.size())};
++      b.write(reinterpret_cast<const char *>(g), sizeof g);
++      b.write(reinterpret_cast<const char *>(w.queries.data()), std::streamsize(w.queries.size() * sizeof(QueryRec)));
++    }
++    need(a.good() && b.good() && t.good(), "write windows");
++  }
++  inline void append_inserts(const std::string &dir, const std::vector<InsertRec> &recs) {
++    std::ofstream f(dir + "/inserts.bin", std::ios::binary | std::ios::app);
++    f.write(reinterpret_cast<const char *>(recs.data()), std::streamsize(recs.size() * sizeof(InsertRec)));
++    need(f.good(), "write inserts");
++  }
++
++  struct DiskCounters {
++    uint64_t reads = 0, sectors_read = 0, writes = 0, sectors_written = 0;
++    bool ok = false;
++  };
++  inline std::string device_name_of(const std::string &path) {
++    struct stat st {};
++    if (::stat(path.c_str(), &st) != 0)
++      return "";
++    std::ifstream in("/proc/diskstats");
++    std::string line;
++    while (std::getline(in, line)) {
++      std::istringstream s(line);
++      unsigned ma = 0, mi = 0;
++      std::string name;
++      if (s >> ma >> mi >> name && ma == major(st.st_dev) && mi == minor(st.st_dev))
++        return name;
++    }
++    return "";
++  }
++  inline DiskCounters disk_counters(const std::string &device) {
++    DiskCounters c;
++    std::ifstream in("/proc/diskstats");
++    std::string line;
++    while (std::getline(in, line)) {
++      std::istringstream s(line);
++      unsigned ma = 0, mi = 0;
++      std::string name;
++      uint64_t f[11] = {0};
++      if (!(s >> ma >> mi >> name) || name != device)
++        continue;
++      for (auto &x : f)
++        s >> x;
++      c.reads = f[0];
++      c.sectors_read = f[2];
++      c.writes = f[4];
++      c.sectors_written = f[6];
++      c.ok = true;
++    }
++    return c;
++  }
++  inline uint64_t io_field(const std::string &io, const char *key) {
++    const size_t p = io.find(key);
++    if (p == std::string::npos)
++      return 0;
++    return std::strtoull(io.c_str() + p + std::strlen(key), nullptr, 10);
++  }
++  struct ProcIo {
++    uint64_t read_bytes = 0, write_bytes = 0;
++  };
++  inline ProcIo proc_io() {
++    const std::string io = proc_text("/proc/self/io");
++    return ProcIo{io_field(io, "read_bytes: "), io_field(io, "write_bytes: ")};
++  }
++
++  class Sampler {
++   public:
++    Sampler(const std::string &path, const std::string &device, uint32_t period_ms, Clock::time_point t0,
++            std::function<uint64_t()> count)
++        : device_(device), period_(period_ms), t0_(t0), count_(std::move(count)), out_(path) {
++      out_ << "t_us\tdev_reads\tdev_sectors_read\tdev_writes\tdev_sectors_written\t"
++              "proc_read_bytes\tproc_write_bytes\tvm_rss_kb\tvm_hwm_kb\tvm_swap_kb\tcount\n";
++      th_ = std::thread([this] { loop(); });
++    }
++    ~Sampler() {
++      stop_ = true;
++      if (th_.joinable())
++        th_.join();
++    }
++    void sample() {
++      const DiskCounters d = disk_counters(device_);
++      const std::string io = proc_text("/proc/self/io"), st = proc_text("/proc/self/status");
++      std::lock_guard<std::mutex> lk(mu_);
++      out_ << uint64_t(us_since(t0_, Clock::now())) << '\t' << d.reads << '\t' << d.sectors_read << '\t' << d.writes
++           << '\t' << d.sectors_written << '\t' << io_field(io, "read_bytes: ") << '\t' << io_field(io, "write_bytes: ")
++           << '\t' << status_kb(st, "VmRSS:") << '\t' << status_kb(st, "VmHWM:") << '\t' << status_kb(st, "VmSwap:")
++           << '\t' << count_() << '\n';
++      out_.flush();
++    }
++
++   private:
++    void loop() {
++      while (!stop_) {
++        sample();
++        for (uint32_t s = 0; s < period_ && !stop_; s += 20)
++          std::this_thread::sleep_for(std::chrono::milliseconds(20));
++      }
++    }
++    std::string device_;
++    uint32_t period_;
++    Clock::time_point t0_;
++    std::function<uint64_t()> count_;
++    std::ofstream out_;
++    std::mutex mu_;
++    std::atomic<bool> stop_{false};
++    std::thread th_;
++  };
++
++  inline double settle(const std::string &device, uint32_t stable_ms = 2000, uint32_t max_ms = 10000) {
++    const auto a = Clock::now();
++    uint64_t last = disk_counters(device).sectors_written;
++    auto since = Clock::now();
++    while (true) {
++      std::this_thread::sleep_for(std::chrono::milliseconds(200));
++      const uint64_t now = disk_counters(device).sectors_written;
++      if (now != last) {
++        last = now;
++        since = Clock::now();
++      }
++      if (std::chrono::duration<double, std::milli>(Clock::now() - since).count() >= stable_ms)
++        break;
++      if (std::chrono::duration<double, std::milli>(Clock::now() - a).count() >= max_ms)
++        break;
++    }
++    return std::chrono::duration<double, std::milli>(Clock::now() - a).count();
++  }
++
++}  // namespace growth
+--- /dev/null
++++ b/pipeann_growth.cpp
+@@ -0,0 +1,346 @@
++#include "growth_core.h"
++
++#include <filesystem>
++#include <initializer_list>
++#include <map>
++#include <memory>
++
++#include "linux_aligned_file_reader.h"
++#include "nbr/pq_nbr.h"
++#include "ssd_index.h"
++
++namespace {
++  namespace gc = growth;
++  using gc::need;
++  using Clock = gc::Clock;
++  constexpr const char *SYSTEM = "PipeANN";
++  constexpr uint32_t K = 10;
++
++#ifdef READ_ONLY_TESTS
++  constexpr bool kUpdateProfile = false;
++#else
++  constexpr bool kUpdateProfile = true;
++#endif
++
++  struct Args {
++    std::map<std::string, std::string> a;
++    Args(int argc, char **argv) {
++      for (int i = 2; i + 1 < argc; i += 2)
++        need(std::string(argv[i]).rfind("--", 0) == 0 && a.emplace(argv[i], argv[i + 1]).second,
++             std::string("option ") + argv[i]);
++    }
++    bool has(const char *k) const {
++      return a.count(k) != 0;
++    }
++    std::string req(const char *k) const {
++      need(has(k), std::string("missing ") + k);
++      return a.at(k);
++    }
++    std::string str(const char *k, const std::string &d = "") const {
++      return has(k) ? a.at(k) : d;
++    }
++    uint64_t u(const char *k, uint64_t d) const {
++      return has(k) ? std::stoull(a.at(k)) : d;
++    }
++    void allow(std::initializer_list<const char *> keys) const {
++      for (const auto &kv : a) {
++        bool known = false;
++        for (const char *k : keys)
++          known = known || kv.first == k;
++        need(known, "unknown option " + kv.first + " for this mode");
++      }
++    }
++  };
++  struct Queries {
++    uint32_t rows = 0, dim = 0;
++    std::vector<float> v;
++  };
++  Queries load_fbin(const std::string &path) {
++    Queries q;
++    std::ifstream in(path, std::ios::binary);
++    need(in.good(), "open " + path);
++    in.read(reinterpret_cast<char *>(&q.rows), 4);
++    in.read(reinterpret_cast<char *>(&q.dim), 4);
++    q.v.resize(size_t(q.rows) * q.dim);
++    in.read(reinterpret_cast<char *>(q.v.data()), std::streamsize(q.v.size() * 4));
++    need(in.good(), "read " + path);
++    return q;
++  }
++  std::string hex32(float f) {
++    uint32_t u;
++    std::memcpy(&u, &f, 4);
++    char b[12];
++    std::snprintf(b, sizeof b, "%08x", u);
++    return b;
++  }
++  std::string host() {
++    char h[256] = {0};
++    gethostname(h, sizeof h - 1);
++    return h;
++  }
++  void write_text(const std::string &path, const std::string &text) {
++    std::ofstream f(path);
++    f << text;
++    need(f.good(), "write " + path);
++  }
++
++  struct Engine {
++    std::shared_ptr<AlignedFileReader> reader;
++    pipeann::AbstractNeighbor<float> *nbr = nullptr;
++    std::unique_ptr<pipeann::SSDIndex<float>> index;
++    Engine(const std::string &prefix, bool writes, pipeann::IndexBuildParameters &params) {
++      reader.reset(new LinuxAlignedFileReader());
++      nbr = new pipeann::PQNeighbor<float>(pipeann::Metric::L2);
++      index = std::make_unique<pipeann::SSDIndex<float>>(pipeann::Metric::L2, reader, nbr, true, &params);
++      need(index->load(prefix.c_str(), writes) == 0, "index load");
++    }
++  };
++
++  struct Result {
++    uint32_t nret = 0;
++    uint32_t tags[K];
++    float dists[K];
++    double us = 0;
++    uint32_t worker = 0;
++  };
++
++  Result search_one(Engine &e, const float *q, uint32_t L, uint32_t W) {
++    thread_local std::vector<uint32_t> tags;
++    thread_local std::vector<float> dists;
++    tags.assign(L, 0xffffffffu);
++    dists.assign(L, 0.0f);
++    Result r;
++    const auto a = Clock::now();
++    const size_t got = e.index->pipe_search(q, L, 0, L, tags.data(), dists.data(), W, nullptr);
++    r.us = gc::us_since(a, Clock::now());
++    r.nret = uint32_t(std::min<size_t>(got, K));
++    for (uint32_t k = 0; k < r.nret; ++k) {
++      r.tags[k] = tags[k];
++      r.dists[k] = dists[k];
++    }
++    return r;
++  }
++
++  std::unique_ptr<gc::WorkerPool> make_search_pool(Engine &e, uint32_t threads) {
++    return std::make_unique<gc::WorkerPool>(
++        threads, [&e](uint32_t) { e.reader->register_thread(0); }, [&e](uint32_t) { e.reader->deregister_thread(); });
++  }
++
++  void eval_dump(Engine &e, gc::WorkerPool &pool, const Queries &q, const std::vector<uint32_t> &rows, uint32_t L,
++                 uint32_t W, const std::string &dir) {
++    std::filesystem::create_directories(dir);
++    std::vector<Result> res(rows.size());
++    const auto t0 = Clock::now();
++    const gc::WorkerPool::ItemFn fn = [&](uint32_t w, uint64_t i) {
++      res[i] = search_one(e, q.v.data() + size_t(rows[i]) * q.dim, L, W);
++      res[i].worker = w;
++    };
++    pool.parallel_for(rows.size(), fn);
++    const double wall = std::chrono::duration<double>(Clock::now() - t0).count();
++    std::ofstream t(dir + "/returned_tags.tsv");
++    t << "query_row\treturned_tags\treturned_dist_bits\tlatency_us\tworker\n";
++    for (size_t i = 0; i < rows.size(); ++i) {
++      t << rows[i] << '\t';
++      for (uint32_t k = 0; k < res[i].nret; ++k)
++        t << (k ? ";" : "") << res[i].tags[k];
++      t << '\t';
++      for (uint32_t k = 0; k < res[i].nret; ++k)
++        t << (k ? ";" : "") << hex32(res[i].dists[k]);
++      t << '\t' << res[i].us << '\t' << res[i].worker << '\n';
++    }
++    need(t.good(), "write eval");
++    std::ostringstream s;
++    s << "{\"queries\":" << rows.size() << ",\"wall_s\":" << wall << ",\"L\":" << L << ",\"W\":" << W << "}\n";
++    write_text(dir + "/eval.json", s.str());
++  }
++
++  std::vector<uint32_t> query_rows(const Queries &q, const Args &a) {
++    const uint64_t b = a.u("--query-begin", 0), lim = a.u("--query-limit", 0),
++                   end = lim ? std::min<uint64_t>(q.rows, b + lim) : q.rows;
++    need(b < q.rows, "query begin");
++    std::vector<uint32_t> r;
++    for (uint64_t i = b; i < end; ++i)
++      r.push_back(uint32_t(i));
++    return r;
++  }
++
++  int mode_eval(const Args &a) {
++    a.allow({"--output", "--index", "--queries", "--query-begin", "--query-limit", "--search-L", "--search-W",
++             "--eval-threads"});
++    const std::string out = a.req("--output");
++    need(!std::filesystem::exists(out), "output must be new");
++    const uint32_t threads = uint32_t(a.u("--eval-threads", 8)), L = uint32_t(std::stoul(a.req("--search-L"))),
++                   W = uint32_t(a.u("--search-W", 32));
++    pipeann::IndexBuildParameters params;
++    params.max_nthreads = 2 * threads + 4;
++    Engine e(a.req("--index"), false, params);
++    const Queries q = load_fbin(a.req("--queries"));
++    need(q.dim == e.index->meta_.data_dim, "query dim");
++    auto pool = make_search_pool(e, threads);
++    eval_dump(e, *pool, q, query_rows(q, a), L, W, out);
++    std::ostringstream s;
++    s << "{\"system\":\"" << SYSTEM << "\",\"profile\":\"" << (kUpdateProfile ? "update" : "search-only")
++      << "\",\"host\":\"" << host() << "\",\"compiler\":\"" << __VERSION__
++      << "\",\"npoints\":" << e.index->meta_.npoints << "}\n";
++    write_text(out + "/run.json", s.str());
++    pool.reset();
++    return 0;
++  }
++
++  int mode_grow(const Args &a) {
++    need(kUpdateProfile, "grow needs the update profile build");
++    a.allow({"--output",       "--index",         "--queries",          "--query-begin",    "--query-limit",
++             "--search-L",     "--search-W",      "--source",           "--source-header",  "--insert-begin-row",
++             "--insert-count", "--step",          "--checkpoint-every", "--insert-threads", "--search-threads",
++             "--eval-threads", "--insert-L",      "--insert-W",         "--window-gap-ms",  "--search-think-ms",
++             "--sample-ms",    "--settle-max-ms", "--chunk-rows"});
++    const std::string out = a.req("--output");
++    need(!std::filesystem::exists(out), "output must be new");
++    std::filesystem::create_directories(out);
++    const uint64_t n = a.u("--insert-count", 0), begin = a.u("--insert-begin-row", 0), step = a.u("--step", 1000000),
++                   every = a.u("--checkpoint-every", 1);
++    const uint32_t ins = uint32_t(a.u("--insert-threads", 10)), srch = uint32_t(a.u("--search-threads", 32)),
++                   evalt = uint32_t(a.u("--eval-threads", srch));
++    const uint32_t L = uint32_t(std::stoul(a.req("--search-L"))), W = uint32_t(a.u("--search-W", 32));
++    const uint32_t gap = uint32_t(a.u("--window-gap-ms", 6000)), think = uint32_t(a.u("--search-think-ms", 0));
++    const uint32_t sample_ms = uint32_t(a.u("--sample-ms", 5000)), settle_max = uint32_t(a.u("--settle-max-ms", 10000));
++    need(n >= 1 && step >= 1 && every >= 1 && ins >= 1 && srch >= 1 && evalt >= 1, "grow sizes");
++    pipeann::IndexBuildParameters params;
++    params.L = uint32_t(std::stoul(a.req("--insert-L")));
++    params.beam_width = uint32_t(a.u("--insert-W", 8));
++    params.max_nthreads = 2 * (ins + srch) + evalt + 8;
++    need(params.L >= 10 && params.L <= 4096, "--insert-L");
++    const std::string prefix = a.req("--index");
++    Engine e(prefix, true, params);
++    const Queries q = load_fbin(a.req("--queries"));
++    need(q.dim == e.index->meta_.data_dim, "query dim");
++    gc::RowSource src(a.req("--source"), a.u("--source-header", 4096), uint32_t(q.dim));
++    need(src.rows_available() >= begin + n, "source rows");
++    auto &index = *e.index;
++    const auto t0 = Clock::now();
++    const std::string device = gc::device_name_of(prefix + "_disk.index");
++    const std::function<uint64_t()> count = [&index]() { return uint64_t(index.cur_id.load()); };
++    gc::Sampler sampler(out + "/samples.tsv", device, sample_ms, t0, count);
++    const std::vector<uint32_t> rows = query_rows(q, a);
++    {
++      std::ostringstream s;
++      s << "{\"system\":\"" << SYSTEM << "\",\"host\":\"" << host() << "\",\"compiler\":\"" << __VERSION__
++        << "\",\"index\":\"" << prefix << "\",\"n0\":" << index.meta_.npoints << ",\"insert_begin_row\":" << begin
++        << ",\"insert_count\":" << n << ",\"step\":" << step << ",\"checkpoint_every\":" << every
++        << ",\"insert_threads\":" << ins << ",\"search_threads\":" << srch << ",\"eval_threads\":" << evalt
++        << ",\"insert_L\":" << params.L << ",\"insert_W\":" << params.beam_width << ",\"search_L\":" << L
++        << ",\"search_W\":" << W << ",\"window_gap_ms\":" << gap << ",\"search_think_ms\":" << think
++        << ",\"settle_max_ms\":" << settle_max << ",\"device\":\"" << device << "\",\"output_device\":\""
++        << gc::device_name_of(out) << "\",\"query_rows\":" << rows.size() << "}\n";
++      write_text(out + "/run.json", s.str());
++    }
++    auto search_pool = make_search_pool(e, srch);
++    std::unique_ptr<gc::WorkerPool> eval_pool_owned;
++    if (evalt != srch)
++      eval_pool_owned = make_search_pool(e, evalt);
++    gc::WorkerPool &eval_pool = eval_pool_owned ? *eval_pool_owned : *search_pool;
++    gc::WorkerPool insert_pool(ins, nullptr, [&e](uint32_t) {
++      e.reader->get_ctx();
++      e.reader->deregister_thread();
++    });
++    gc::InsertRunner inserter(src, insert_pool, a.u("--chunk-rows", 65536), t0);
++    std::ofstream steps(out + "/steps.tsv");
++    steps << "step\tfirst_row\trows\tinsert_wall_s\tinserts_per_s\twindows\twindow_queries\tsettle_ms\t"
++             "dev_writes\tdev_sectors_written\tdev_reads\tdev_sectors_read\tcount\t"
++             "proc_read_bytes\tproc_write_bytes\tt_start_us\tt_end_us\n";
++    auto checkpoint = [&](uint64_t k) {
++      eval_dump(e, eval_pool, q, rows, L, W, out + "/checkpoints/" + std::to_string(k));
++      sampler.sample();
++    };
++    checkpoint(0);
++    const std::function<gc::SearchOut(uint32_t, uint32_t)> search = [&](uint32_t, uint32_t row) {
++      const Result r = search_one(e, q.v.data() + size_t(row) * q.dim, L, W);
++      gc::SearchOut o;
++      o.nret = r.nret;
++      for (uint32_t k = 0; k < r.nret; ++k)
++        o.ids[k] = r.tags[k];
++      return o;
++    };
++    const gc::InsertRunner::Fn insert = [&](const float *x, uint64_t row, uint32_t) {
++      return uint32_t(index.insert_in_place(x, uint32_t(row)));
++    };
++    uint64_t seq = 0;
++    double insert_wall_total = 0;
++    const uint64_t nsteps = (n + step - 1) / step;
++    for (uint64_t s = 0; s < nsteps; ++s) {
++      const uint64_t r0 = begin + s * step, r1 = std::min(begin + n, r0 + step);
++      const gc::DiskCounters d_a = gc::disk_counters(device);
++      const gc::ProcIo p_a = gc::proc_io();
++      std::atomic<bool> stop{false};
++      std::vector<gc::Window> windows;
++      std::string search_error;
++      std::thread searcher([&] {
++        try {
++          windows = gc::run_windows(*search_pool, rows, L, gap, think, s + 1, seq, stop, search, count, t0);
++        } catch (const std::exception &ex) {
++          search_error = ex.what();
++        }
++      });
++      const auto ia = Clock::now();
++      std::vector<gc::InsertRec> recs;
++      std::string insert_error;
++      try {
++        recs = inserter.run(r0, r1, insert);
++      } catch (const std::exception &ex) {
++        insert_error = ex.what();
++      }
++      const auto ie = Clock::now();
++      const double insert_wall = std::chrono::duration<double>(ie - ia).count();
++      insert_wall_total += insert_wall;
++      stop = true;
++      searcher.join();
++      need(insert_error.empty(), insert_error);
++      need(search_error.empty(), "search windows: " + search_error);
++      const double settle_ms = gc::settle(device, 2000, settle_max);
++      const gc::DiskCounters d_b = gc::disk_counters(device);
++      const gc::ProcIo p_b = gc::proc_io();
++      gc::append_inserts(out, recs);
++      gc::append_windows(out, windows);
++      size_t wq = 0;
++      for (const auto &w : windows)
++        wq += w.queries.size();
++      seq += windows.size();
++      steps << (s + 1) << '\t' << r0 << '\t' << (r1 - r0) << '\t' << insert_wall << '\t'
++            << double(r1 - r0) / insert_wall << '\t' << windows.size() << '\t' << wq << '\t' << settle_ms << '\t'
++            << (d_b.writes - d_a.writes) << '\t' << (d_b.sectors_written - d_a.sectors_written) << '\t'
++            << (d_b.reads - d_a.reads) << '\t' << (d_b.sectors_read - d_a.sectors_read) << '\t' << count() << '\t'
++            << (p_b.read_bytes - p_a.read_bytes) << '\t' << (p_b.write_bytes - p_a.write_bytes) << '\t'
++            << uint64_t(gc::us_since(t0, ia)) << '\t' << uint64_t(gc::us_since(t0, ie)) << std::endl;
++      std::cout << "GROWTH_STEP " << (s + 1) << "/" << nsteps << " rows=" << (r1 - r0)
++                << " inserts_per_s=" << double(r1 - r0) / insert_wall << " windows=" << windows.size()
++                << " count=" << count() << std::endl;
++      if ((s + 1) % every == 0 || s + 1 == nsteps)
++        checkpoint(s + 1);
++    }
++    std::ostringstream s;
++    s << "{\"status\":\"COMPLETE\",\"count\":" << count() << ",\"inserted\":" << n
++      << ",\"insert_wall_s\":" << insert_wall_total << ",\"inserts_per_s\":" << double(n) / insert_wall_total
++      << ",\"wall_s\":" << std::chrono::duration<double>(Clock::now() - t0).count() << "}\n";
++    write_text(out + "/summary.json", s.str());
++    std::cout << "GROWTH_SUMMARY " << s.str();
++    eval_pool_owned.reset();
++    search_pool.reset();
++    return 0;
++  }
++}  // namespace
++
++int main(int argc, char **argv) {
++  try {
++    need(argc >= 2, "usage: pipeann_growth grow|eval --option value ...");
++    const std::string mode = argv[1];
++    const Args args(argc, argv);
++    if (mode == "grow")
++      return mode_grow(args);
++    if (mode == "eval")
++      return mode_eval(args);
++    throw std::runtime_error("unknown mode " + mode);
++  } catch (const std::exception &e) {
++    std::cerr << "pipeann_growth: " << e.what() << '\n';
++    return 1;
++  }
++}

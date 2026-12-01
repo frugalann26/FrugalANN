@@ -1,0 +1,34 @@
+--- a/src/gorgeous/deco_index.cpp
++++ b/src/gorgeous/deco_index.cpp
+@@ -363,15 +363,15 @@
+     separate_vectors_ = sep_file != nullptr && *sep_file;
+     if (!separate_vectors_ || !use_graph_rep_index_ ||
+         metric != diskann::Metric::L2 || sizeof(T) != 4 ||
+-        GR_SECTOR_LEN != 4096 || pq_file_dim * sizeof(T) != 16384)
++        GR_SECTOR_LEN != 4096)
+       throw std::runtime_error(
+-          "Sep requires separate FP32 D4096 vectors and 4 KiB graph pages");
++          "Sep requires separate FP32 vectors and 4 KiB graph pages");
+     const char *header = std::getenv("FRUGALANN_SEP_VECTOR_HEADER_BYTES");
+     if (header)
+       sep_vector_header_bytes_ = std::stoull(header);
+     if (sep_vector_header_bytes_ % 4096 != 0)
+       throw std::runtime_error("Sep vector header must be 4 KiB aligned");
+-    sep_vector_read_bytes_ = pq_file_dim * sizeof(T);
++    sep_vector_read_bytes_ = ROUND_UP(pq_file_dim * sizeof(T), 4096);
+     emb_fid = io_manager->open(sep_file, O_DIRECT | O_RDONLY | O_LARGEFILE);
+     io_scratch_stride_ = std::max(GR_SECTOR_LEN, sep_vector_read_bytes_);
+     std::cout << "Sep vector_file=" << sep_file
+@@ -386,6 +386,12 @@
+                            nchunks_u64);
+ 
+     this->num_points = npts_u64;
++    struct stat vector_stat {};
++    if (::stat(sep_file, &vector_stat) != 0 ||
++        _u64(vector_stat.st_size) !=
++            sep_vector_header_bytes_ + num_points * sep_vector_read_bytes_)
++      throw std::runtime_error(
++          "Sep vector file must hold one 4 KiB-aligned slot per point");
+     this->n_chunks = nchunks_u64;
+ 
+     pq_table.load_pq_centroid_bin(pq_table_bin.c_str(), nchunks_u64);

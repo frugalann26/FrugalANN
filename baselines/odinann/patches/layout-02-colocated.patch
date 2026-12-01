@@ -1,0 +1,131 @@
+--- /dev/null
++++ b/tools/growth_fixture.cpp
+@@ -0,0 +1,128 @@
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <cstdint>
++#include <cstring>
++#include <iostream>
++#include <map>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace {
++  void need(bool ok, const std::string &why) {
++    if (!ok)
++      throw std::runtime_error(why);
++  }
++  template<class T>
++  T get(const void *p) {
++    T x;
++    std::memcpy(&x, p, sizeof(x));
++    return x;
++  }
++  template<class T>
++  void put(void *p, T x) {
++    std::memcpy(p, &x, sizeof(x));
++  }
++  constexpr uint64_t PAGE = 4096;
++
++  struct Args {
++    std::map<std::string, std::string> a;
++    Args(int argc, char **argv) {
++      for (int i = 1; i + 1 < argc; i += 2)
++        need(std::string(argv[i]).rfind("--", 0) == 0 && a.emplace(argv[i], argv[i + 1]).second,
++             std::string("option ") + argv[i]);
++    }
++    std::string req(const char *k) const {
++      need(a.count(k) != 0, std::string("missing ") + k);
++      return a.at(k);
++    }
++    uint64_t u(const char *k, uint64_t d) const {
++      return a.count(k) ? std::stoull(a.at(k)) : d;
++    }
++  };
++  struct File {
++    int fd = -1;
++    std::string path;
++    File(const std::string &p, int flags, mode_t mode = 0644) : path(p) {
++      fd = ::open(p.c_str(), flags | O_CLOEXEC, mode);
++      need(fd >= 0, "open " + p);
++    }
++    ~File() {
++      if (fd >= 0)
++        ::close(fd);
++    }
++    uint64_t size() const {
++      struct stat st {};
++      need(::fstat(fd, &st) == 0, "stat " + path);
++      return uint64_t(st.st_size);
++    }
++    void read(uint64_t off, void *dst, size_t n) const {
++      size_t done = 0;
++      while (done < n) {
++        const ssize_t r = ::pread(fd, (char *) dst + done, n - done, off_t(off + done));
++        if (r < 0 && errno == EINTR)
++          continue;
++        need(r > 0, "read " + path);
++        done += size_t(r);
++      }
++    }
++    void write(uint64_t off, const void *src, size_t n) const {
++      size_t done = 0;
++      while (done < n) {
++        const ssize_t r = ::pwrite(fd, (const char *) src + done, n - done, off_t(off + done));
++        if (r < 0 && errno == EINTR)
++          continue;
++        need(r > 0, "write " + path);
++        done += size_t(r);
++      }
++    }
++  };
++  constexpr uint32_t D = 4096;
++  uint64_t source_rows(const File &f, uint64_t header) {
++    return (f.size() - header) / (uint64_t(D) * 4);
++  }
++
++  int colocated(const Args &a) {
++    const File hot(a.req("--hot"), O_RDONLY), src(a.req("--source"), O_RDONLY);
++    const uint64_t h = a.u("--header", PAGE);
++    std::vector<uint8_t> hh(PAGE);
++    hot.read(0, hh.data(), PAGE);
++    auto field = [&](int i) { return get<uint64_t>(hh.data() + 8 + 8 * i); };
++    const uint64_t n = field(0), entry = field(2), max_node = field(3), npp = field(4), range = field(7);
++    need(get<uint32_t>(hh.data()) >= 11 && field(1) == D && field(9) == 1 && npp >= 1 && max_node == (range + 1) * 4,
++         "hot graph header");
++    need(a.u("--count", n) == n && n <= source_rows(src, h), "rows");
++    const uint64_t rec = uint64_t(D) * 4 + (range + 1) * 4, sectors = (rec + PAGE - 1) / PAGE;
++    const File out(a.req("--out"), O_CREAT | O_EXCL | O_WRONLY);
++    std::vector<uint8_t> header(PAGE, 0);
++    put<uint32_t>(header.data(), 9);
++    put<uint32_t>(header.data() + 4, 1);
++    const uint64_t v[9] = {n, D, entry, rec, 0, n, 0, range, 0};
++    std::memcpy(header.data() + 8, v, sizeof v);
++    out.write(0, header.data(), PAGE);
++    std::vector<uint8_t> node(sectors * PAGE);
++    for (uint64_t id = 0; id < n; ++id) {
++      std::fill(node.begin(), node.end(), 0);
++      src.read(h + id * D * 4, node.data(), size_t(D) * 4);
++      hot.read(PAGE + (id / npp) * PAGE + (id % npp) * max_node, node.data() + size_t(D) * 4, max_node);
++      out.write(PAGE + id * sectors * PAGE, node.data(), node.size());
++    }
++    need(::fsync(out.fd) == 0, "fsync");
++    std::cout << "rows=" << n << " record=" << rec << " sectors=" << sectors << " entry=" << entry << "\n";
++    return 0;
++  }
++}  // namespace
++
++int main(int argc, char **argv) {
++  try {
++    need(argc >= 2, "usage: growth_fixture --hot GRAPH --source VECTORS --count N --out FILE [--header BYTES]");
++    return colocated(Args(argc, argv));
++  } catch (const std::exception &e) {
++    std::cerr << "growth_fixture: " << e.what() << '\n';
++    return 1;
++  }
++}

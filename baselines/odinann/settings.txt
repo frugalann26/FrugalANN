@@ -1,0 +1,54 @@
+OdinANN: run settings of the measurements in the paper
+
+Query-only workload (variant query; query-io for the read counts)
+
+  numactl --physcpubind=CPUS --interleave=NODES bin/native_pipeann_sweep \
+    PREFIX QUERIES GROUND_TRUTH OUT_DIR T 32 L 10 CPUS 0 N D 192 flag0
+
+  PREFIX        PREFIX_disk.index (co-located records, 9-field header), PREFIX_disk.index.tags,
+                PREFIX_pq_compressed.bin and PREFIX_pq_pivots.bin (routing PQ, 256 bytes per vector)
+  QUERIES       10,000 held-out queries (fbin), each searched once per process
+  T             query workers: 8, 16, 32, 64, 128
+  32            cap of the pipeline width; PipeANN's pipe search starts it at 4
+  L             90 at Recall@10 0.90 on Qwen3; the recall sweeps vary L
+  10            K
+  CPUS          one CPU per worker: the first T of 0-31, 64-95, 32-63, 96-127
+  NODES         0,1 up to 64 workers, else 0,1,2,3
+  0             warmup queries
+  N D           100000000 4096 (Qwen3); 10000000 5376 (Harrier); 10000000 and D of 256 to 4096 (dimension analysis)
+  192           maximum degree
+  flag0         each worker opens a plain io_uring ring after its CPU pin, and pipe search uses that ring instead of an
+                SQPOLL ring (whose poller thread would spin on the pinned CPU). FrugalANN's search uses plain rings too.
+  before each process: sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory
+
+Mixed workload (variant mixed; mixed-io for the read and write counts)
+
+  GROWTH_PLAN=omp:16:64 GROWTH_DIAG_DIR=OUT_DIR.diag OMP_DYNAMIC=false bin/pipeann_growth grow --index PREFIX \
+    --search-L 100 --search-W 32 --queries QUERIES --query-limit 0 --source VECTORS --insert-begin-row 50000000 \
+    --insert-count 100000 --step 10000 --checkpoint-every 10 --insert-threads 16 --search-threads 64 --eval-threads 64 \
+    --insert-L 224 --insert-W 8 --window-gap-ms 0 --search-think-ms 0 --sample-ms 5000 --settle-max-ms 120000 \
+    --output OUT_DIR
+
+  PREFIX        the initial index of rows [0, 50M) (co-located records, 9-field header, routing PQ as above)
+  VECTORS       the FP32 vector file that the inserted rows [50M, 50.1M) come from
+  16            insertion workers
+  queries       64 query workers search back to back during the insertions (closed loop)
+  GROWTH_DIAG_DIR  an existing directory; each step's insertion worker times and process CPU time (threads.tsv,
+                phases.jsonl) are appended there at the end of the step's timed insertions
+  repetitions   2 per configuration
+  before each run: the initial index is written again, the SSD is trimmed (fstrim), and the run starts after the
+                device's written-sector count has stayed still for 60 s
+
+Index layouts (the tools in bin/ of every variant)
+
+  bin/layout_pipeann GRAPH VECTORS PREFIX_disk.index N D 192 [VECTORS_ROWS]
+  bin/growth_fixture --hot GRAPH --source VECTORS --count 50000000 --out PREFIX_disk.index
+
+  layout_pipeann  the query-only indexes: Qwen3 (100M, 4,096 dimensions), Harrier (10M, 5,376 dimensions) and the
+                dimension analysis (10M, 256 to 4,096 dimensions)
+  growth_fixture  the initial index of the mixed workload (the first 50M rows)
+  GRAPH         the graph alone: a 4 KiB header of 11 to 13 fields, then 4 KiB pages of adjacency records
+                (u16 degree, u16 0, R u32 neighbor IDs)
+  VECTORS       the FP32 vectors: a 4 KiB header, then one vector per row
+  VECTORS_ROWS  rows of VECTORS when it holds more than N; the first N are read
+  output        the 9-field header and one record per vector: D FP32 values, u16 degree, u16 0, R u32 neighbor IDs

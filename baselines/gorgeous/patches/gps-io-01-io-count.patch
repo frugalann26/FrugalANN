@@ -1,0 +1,369 @@
+--- /dev/null
++++ b/include/aio_count.h
+@@ -0,0 +1,234 @@
++#pragma once
++#include <libaio.h>
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <mutex>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace aioc {
++  enum Field : uint8_t {
++    REQUESTS,
++    SUBMIT_BYTES,
++    ACCEPTED,
++    SUBMITS,
++    SUBMIT_SHORT,
++    SUBMIT_FAILED,
++    DONE,
++    BYTES,
++    FAILED,
++    RES2,
++    GRAPH_REQUESTS,
++    GRAPH_BYTES,
++    RERANK_REQUESTS,
++    RERANK_BYTES,
++    GRAPH_HITS,
++    EMB_HITS,
++    kFields
++  };
++  inline const char *const kFieldName[kFields] = {
++      "requests",        "submit_bytes",  "accepted",       "submits",
++      "submit_short",    "submit_failed", "done",           "bytes",
++      "failed",          "res2",          "graph_requests", "graph_bytes",
++      "rerank_requests", "rerank_bytes",  "graph_hits",     "emb_hits"};
++  enum Kind : uint8_t { SUBMIT, EVENT, SUBMIT_CALL };
++  inline const char *const kKindName[] = {"submit", "event", "submit_call"};
++
++  struct Rec {
++    uint64_t ns, buf, offset, len;
++    int64_t  res;
++    uint8_t  kind;
++  };
++
++  struct Block {
++    std::atomic<uint64_t> v[kFields];
++    std::vector<Rec>      trace;
++    uint32_t              thread = 0;
++    bool                  tracing = false;
++  };
++
++  struct Registry {
++    std::mutex           mu;
++    std::vector<Block *> blocks;
++    const char          *trace = std::getenv("FRUGALANN_IOC_TRACE");
++  };
++  inline Registry &reg() {
++    static Registry r;
++    return r;
++  }
++
++  inline Block &block() {
++    thread_local Block *t = nullptr;
++    if (__builtin_expect(t == nullptr, 0)) {
++      Block    *b = new Block();
++      Registry &r = reg();
++      b->tracing = r.trace != nullptr && *r.trace != 0;
++      std::lock_guard<std::mutex> lk(r.mu);
++      b->thread = uint32_t(r.blocks.size());
++      r.blocks.push_back(b);
++      t = b;
++    }
++    return *t;
++  }
++
++  inline void add(Block &b, uint8_t f, uint64_t x) {
++    std::atomic<uint64_t> &c = b.v[f];
++    c.store(c.load(std::memory_order_relaxed) + x, std::memory_order_relaxed);
++  }
++
++  inline void note(Block &b, Kind k, const void *buf, uint64_t off,
++                   uint64_t len, int64_t res) {
++    if (__builtin_expect(!b.tracing, 1))
++      return;
++    const uint64_t ns =
++        uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                     std::chrono::steady_clock::now().time_since_epoch())
++                     .count());
++    b.trace.push_back(Rec{ns, uint64_t(reinterpret_cast<uintptr_t>(buf)), off,
++                          len, res, uint8_t(k)});
++  }
++
++  inline void submitted(const struct iocb *cb, long n, long ret) {
++    Block   &b = block();
++    uint64_t bytes = 0;
++    for (long i = 0; i < n; ++i) {
++      bytes += cb[i].u.c.nbytes;
++      note(b, SUBMIT, cb[i].data, uint64_t(cb[i].u.c.offset), cb[i].u.c.nbytes,
++           0);
++    }
++    add(b, REQUESTS, uint64_t(n));
++    add(b, SUBMIT_BYTES, bytes);
++    add(b, SUBMITS, 1);
++    if (ret < 0) {
++      add(b, SUBMIT_FAILED, 1);
++    } else {
++      add(b, ACCEPTED, uint64_t(ret));
++      if (ret < n)
++        add(b, SUBMIT_SHORT, 1);
++    }
++    note(b, SUBMIT_CALL, nullptr, uint64_t(n), 0, ret);
++  }
++
++  inline void events(const struct io_event *ev, long ret) {
++    if (ret <= 0)
++      return;
++    Block &b = block();
++    for (long i = 0; i < ret; ++i) {
++      const int64_t res = int64_t(ev[i].res);
++      if (res < 0) {
++        add(b, FAILED, 1);
++      } else {
++        add(b, DONE, 1);
++        add(b, BYTES, uint64_t(res));
++      }
++      if (ev[i].res2 != 0)
++        add(b, RES2, 1);
++      note(b, EVENT, ev[i].data, 0, 0, res);
++    }
++  }
++
++  template<typename Reqs>
++  inline void count_site(const Reqs &reqs, uint8_t requests, uint8_t bytes) {
++    Block   &b = block();
++    uint64_t n = 0;
++    for (const auto &r : reqs)
++      n += r.len;
++    add(b, requests, reqs.size());
++    add(b, bytes, n);
++  }
++
++  inline void hit(uint8_t f) {
++    add(block(), f, 1);
++  }
++
++  struct Snap {
++    uint64_t v[kFields] = {};
++  };
++
++  inline Snap snapshot() {
++    Snap                        s;
++    Registry                   &r = reg();
++    std::lock_guard<std::mutex> lk(r.mu);
++    for (const Block *b : r.blocks)
++      for (int f = 0; f < kFields; ++f)
++        s.v[f] += b->v[f].load(std::memory_order_relaxed);
++    return s;
++  }
++
++  inline std::string json(const Snap &x) {
++    std::ostringstream s;
++    for (int f = 0; f < kFields; ++f)
++      s << (f ? "," : "") << '"' << kFieldName[f] << "\":" << x.v[f];
++    return s.str();
++  }
++
++  struct Windows {
++    Snap                                   open;
++    std::vector<std::pair<uint64_t, Snap>> closed;
++  };
++  inline Windows &windows() {
++    static Windows w;
++    return w;
++  }
++  inline void window_open() {
++    windows().open = snapshot();
++  }
++  inline void window_close(uint64_t L) {
++    Windows   &w = windows();
++    const Snap now = snapshot();
++    Snap       d;
++    for (int f = 0; f < kFields; ++f)
++      d.v[f] = now.v[f] - w.open.v[f];
++    w.closed.emplace_back(L, d);
++  }
++
++  inline uint64_t dump(const char *path) {
++    std::ofstream t(path);
++    t << "thread\tkind\tbuf\toffset\tlen\tres\tns\n";
++    uint64_t                    n = 0;
++    Registry                   &r = reg();
++    std::lock_guard<std::mutex> lk(r.mu);
++    for (const Block *b : r.blocks)
++      for (const Rec &x : b->trace) {
++        t << b->thread << '\t' << kKindName[x.kind] << '\t' << x.buf << '\t'
++          << x.offset << '\t' << x.len << '\t' << x.res << '\t' << x.ns << '\n';
++        ++n;
++      }
++    return n;
++  }
++
++  inline void window_export(const std::string &prefix, uint64_t queries) {
++    std::ostringstream s;
++    s << "{\"queries\":" << queries << ",\"windows\":[";
++    const Windows &w = windows();
++    for (size_t i = 0; i < w.closed.size(); ++i)
++      s << (i ? "," : "") << "{\"L\":" << w.closed[i].first << ','
++        << json(w.closed[i].second) << '}';
++    s << "],\"total\":{" << json(snapshot())
++      << "},\"threads\":" << reg().blocks.size();
++    const char *trace = reg().trace;
++    if (trace != nullptr && *trace != 0) {
++      s << ",\"trace\":\"" << trace << "\",\"trace_records\":" << dump(trace);
++    } else {
++      s << ",\"trace\":null";
++    }
++    s << '}';
++    std::ofstream(prefix + "_io.json") << s.str() << "\n";
++  }
++}  // namespace aioc
++
++#define PIPEANN_AIOC_SUBMIT(cbs, n, ret) \
++  ::aioc::submitted(cbs, long(n), long(ret))
++#define PIPEANN_AIOC_EVENTS(evts, ret) ::aioc::events(evts, long(ret))
++#define PIPEANN_AIOC_SITE(reqs, which) \
++  ::aioc::count_site(reqs, ::aioc::which##_REQUESTS, ::aioc::which##_BYTES)
++#define PIPEANN_AIOC_HIT(field) ::aioc::hit(::aioc::field)
++#define PIPEANN_AIOC_OPEN() ::aioc::window_open()
++#define PIPEANN_AIOC_CLOSE(L) ::aioc::window_close(uint64_t(L))
++#define PIPEANN_AIOC_EXPORT(prefix, queries) \
++  ::aioc::window_export(prefix, uint64_t(queries))
+--- a/include/file_io_manager.h
++++ b/include/file_io_manager.h
+@@ -45,3 +45,6 @@
+   void get_events(IOContext &ctx, int n_ops);
+   int get_events(IOContext& ctx, int min_r, int max_r, std::vector<char*>& ofts);
+ };
++#ifdef PIPEANN_IO_COUNT
++#include "aio_count.h"
++#endif
+--- a/src/file_io_manager.cpp
++++ b/src/file_io_manager.cpp
+@@ -47,7 +47,7 @@
+       uint64_t n_tries = 0;
+       while (n_tries <= n_retries) {
+         // issue reads
+-        int64_t ret = io_submit(ctx, (int64_t) n_ops, cbs.data());
++        int64_t ret = io_submit(ctx, (int64_t) n_ops, cbs.data()); PIPEANN_AIOC_SUBMIT(cb.data(), n_ops, ret);
+         // if requests didn't get accepted
+         if (ret != (int64_t) n_ops) {
+           std::cerr << "io_submit() failed; returned " << ret
+@@ -58,7 +58,7 @@
+         } else {
+           // wait on io_getevents
+           ret = io_getevents(ctx, (int64_t) n_ops, (int64_t) n_ops, evts.data(),
+-                             nullptr);
++                             nullptr); PIPEANN_AIOC_EVENTS(evts.data(), ret);
+           // if requests didn't complete
+           if (ret != (int64_t) n_ops) {
+             std::cerr << "io_getevents() failed; returned " << ret
+@@ -220,7 +220,7 @@
+     cbs[i] = cb.data() + i;
+   }
+ 
+-  int ret = io_submit(ctx, (int64_t) n_ops, cbs.data());
++  int ret = io_submit(ctx, (int64_t) n_ops, cbs.data()); PIPEANN_AIOC_SUBMIT(cb.data(), n_ops, ret);
+   if (ret != n_ops) {
+     std::cerr << "io_submit() failed; returned " << ret
+               << ", expected=" << n_ops << ", ernno=" << errno << "="
+@@ -254,7 +254,7 @@
+     cbs[i] = cb.data() + i;
+   }
+ 
+-  int ret = io_submit(ctx, (int64_t) n_ops, cbs.data());
++  int ret = io_submit(ctx, (int64_t) n_ops, cbs.data()); PIPEANN_AIOC_SUBMIT(cb.data(), n_ops, ret);
+   if (ret != n_ops) {
+     std::cerr << "io_submit() failed; returned " << ret
+               << ", expected=" << n_ops << ", ernno=" << errno << "="
+@@ -302,7 +302,7 @@
+ void FileIOManager::get_events(IOContext& ctx, int n_ops) {
+   std::vector<io_event_t> evts(n_ops);
+   auto ret = io_getevents(ctx, (int64_t) n_ops, (int64_t) n_ops,
+-                          evts.data(), nullptr);
++                          evts.data(), nullptr); PIPEANN_AIOC_EVENTS(evts.data(), ret);
+   if (ret != (int64_t) n_ops) {
+     std::cerr << "io_getevents() failed; returned " << ret;
+     exit(-1);
+@@ -318,7 +318,7 @@
+   else {
+     struct timespec ts = { 0, 0 } ;
+     ret = io_getevents(ctx, (int64_t) min_r, (int64_t) max_r, evts.data(), &ts);
+-  }
++  } PIPEANN_AIOC_EVENTS(evts.data(), ret);
+   if (ret < min_r) {
+     std::cerr << "io_getevents() failed; returned " << ret;
+     exit(-1);
+--- a/src/gorgeous/index_search_dup_graph.cpp
++++ b/src/gorgeous/index_search_dup_graph.cpp
+@@ -336,7 +336,7 @@
+                 auto id = retset[marker].id;
+                 unsigned mem_pos = node_in_mem_pos(id);
+                 if (mem_pos != INF) {
+-                  cached_node.push(std::make_shared<CacheNode>(id, mem_graph_[mem_pos].size(), mem_graph_[mem_pos].data()));
++                  cached_node.push(std::make_shared<CacheNode>(id, mem_graph_[mem_pos].size(), mem_graph_[mem_pos].data())); PIPEANN_AIOC_HIT(GRAPH_HITS);
+                   if (disk_batch_size > 0)
+                     disk_seen++;
+                   else
+@@ -380,7 +380,7 @@
+                 num_ios++;
+                 ftr_id++;
+               }
+-              io_manager->submit_read_reqs(frontier_read_reqs, gc_index_fid, ctx);
++              io_manager->submit_read_reqs(frontier_read_reqs, gc_index_fid, ctx); PIPEANN_AIOC_SITE(frontier_read_reqs, GRAPH);
+               if (stats != nullptr) stats->read_disk_us += (double) part_timer.elapsed();
+             }
+             if (n_io_in_q == 0 && n_proc_in_q == 0 && n_cached_in_q == 0) break;
+@@ -405,7 +405,7 @@
+             if (page_visited.find(pid) == page_visited.end()) {
+               char* cached_emb_buf = get_mem_emb_addr(retset[l_idx].id);
+               if (cached_emb_buf != nullptr) {
+-                cached_id_bufs.push_back(std::make_pair(retset[l_idx].id, cached_emb_buf));
++                cached_id_bufs.push_back(std::make_pair(retset[l_idx].id, cached_emb_buf)); PIPEANN_AIOC_HIT(EMB_HITS);
+               } else {
+                 auto sector_buf = sector_scratch + sector_scratch_idx * GR_SECTOR_LEN;
+                 sector_scratch_idx = (sector_scratch_idx + 1) % MAX_N_SECTOR_READS;
+@@ -418,7 +418,7 @@
+           }
+           int n_ops = 0;
+           if (frontier_read_reqs.size() != 0) {
+-            n_ops = io_manager->submit_read_reqs(frontier_read_reqs, gc_index_fid, ctx);
++            n_ops = io_manager->submit_read_reqs(frontier_read_reqs, gc_index_fid, ctx); PIPEANN_AIOC_SITE(frontier_read_reqs, RERANK);
+             if (stats != nullptr) {
+               stats-> n_emb_ios += n_ops;
+             }
+--- a/tests/search_disk_index.cpp
++++ b/tests/search_disk_index.cpp
+@@ -213,7 +213,7 @@
+ 
+     auto stats = new diskann::QueryStats[query_num];
+ 
+-    std::vector<uint64_t> query_result_ids_64(recall_at * query_num);
++    std::vector<uint64_t> query_result_ids_64(recall_at * query_num); PIPEANN_AIOC_OPEN();
+     auto                  s = std::chrono::high_resolution_clock::now();
+ 
+     // Using branching outside the for loop instead of inside and 
+@@ -253,7 +253,7 @@
+         }
+       }
+     }
+-    auto                          e = std::chrono::high_resolution_clock::now();
++    auto                          e = std::chrono::high_resolution_clock::now(); PIPEANN_AIOC_CLOSE(L);
+     std::chrono::duration<double> diff = e - s;
+     float qps = (1.0 * query_num) / (1.0 * diff.count());
+ 
+@@ -377,7 +377,7 @@
+     diskann::save_bin<float>(cur_result_path,
+                              query_result_dists[test_id++].data(), query_num,
+                              recall_at);
+-  }
++  } PIPEANN_AIOC_EXPORT(result_output_prefix, query_num);
+ 
+   diskann::aligned_free(query);
+   return 0;

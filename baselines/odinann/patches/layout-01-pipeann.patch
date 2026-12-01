@@ -1,0 +1,96 @@
+--- /dev/null
++++ b/tools/layout_pipeann.cpp
+@@ -0,0 +1,93 @@
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++namespace fs = std::filesystem;
++static void require(bool b, const char *m) {
++  if (!b)
++    throw std::runtime_error(m);
++}
++static void read(std::ifstream &f, char *p, size_t n) {
++  f.read(p, n);
++  require(bool(f), "short read");
++}
++template<class T>
++T get(const char *p) {
++  T v;
++  std::memcpy(&v, p, sizeof(v));
++  return v;
++}
++int main(int argc, char **argv) try {
++  require(argc == 7 || argc == 8, "usage: layout_pipeann GRAPH VECTORS OUTPUT N D R [VECTORS_ROWS]");
++  const uint64_t n = std::stoull(argv[4]), d = std::stoull(argv[5]), r = std::stoull(argv[6]);
++  const uint64_t vrows = argc == 8 ? std::stoull(argv[7]) : n;
++  require(vrows >= n, "VECTORS_ROWS below N");
++  require(n > 0 && n < UINT32_MAX && d > 0 && d <= 65536 && r > 0 && 4 + 4 * r <= 4096, "unsupported N, D or R");
++  const uint64_t adjacency = 4 + 4 * r, per_page = 4096 / adjacency;
++  const uint64_t node = d * 4 + adjacency;
++  const uint64_t packed = 4096 / node;
++  const uint64_t slot = packed ? 4096 : (node + 4095) / 4096 * 4096;
++  const fs::path output(argv[3]);
++  require(!fs::exists(output), "output exists");
++  std::ifstream graph(argv[1], std::ios::binary), vectors(argv[2], std::ios::binary);
++  std::vector<char> gh(4096), vh(4096);
++  read(graph, gh.data(), 4096);
++  read(vectors, vh.data(), 4096);
++  const auto fields = reinterpret_cast<const uint64_t *>(gh.data() + 8);
++  require(get<uint32_t>(gh.data()) >= 11 && get<uint32_t>(gh.data()) <= 13 && get<uint32_t>(gh.data() + 4) == 1,
++          "bad graph header");
++  require(fields[0] == n && fields[1] == d && fields[2] < n && fields[3] == adjacency && fields[4] == per_page &&
++              fields[5] == n && fields[6] == 0 && fields[7] == r && fields[8] == 0 && fields[9] == 1 &&
++              fields[10] == d && fields[11] == 0 && fields[12] == 0,
++          "graph header mismatch");
++  require(get<uint64_t>(vh.data() + 8) == vrows && get<uint64_t>(vh.data() + 16) == d, "vector header mismatch");
++  require(fs::file_size(argv[1]) == 4096 + ((n + per_page - 1) / per_page) * 4096 &&
++              fs::file_size(argv[2]) == 4096 + vrows * d * 4,
++          "input size mismatch");
++  std::vector<char> header(4096, 0);
++  uint32_t shape[2] = {9, 1};
++  std::memcpy(header.data(), shape, 8);
++  uint64_t meta[9] = {n, d, fields[2], node, packed, n, 0, r, 0};
++  std::memcpy(header.data() + 8, meta, sizeof(meta));
++  std::ofstream out(output, std::ios::binary);
++  out.write(header.data(), header.size());
++  const uint64_t batch = packed ? 256 * packed : 256;
++  std::vector<char> originals(batch * d * 4), pages(4096), records(packed ? 256 * 4096 : batch * slot);
++  uint64_t loaded_page = UINT64_MAX;
++  for (uint64_t first = 0; first < n; first += batch) {
++    uint64_t count = std::min(batch, n - first);
++    read(vectors, originals.data(), count * d * 4);
++    std::fill(records.begin(), records.end(), 0);
++    for (uint64_t j = 0; j < count; j++) {
++      uint64_t id = first + j, page = id / per_page;
++      if (page != loaded_page) {
++        read(graph, pages.data(), 4096);
++        loaded_page = page;
++      }
++      const char *a = pages.data() + (id % per_page) * adjacency;
++      uint16_t degree = get<uint16_t>(a), dense = get<uint16_t>(a + 2);
++      require(degree <= r && dense == 0, "bad degree");
++      for (uint16_t k = 0; k < degree; k++)
++        require(get<uint32_t>(a + 4 + k * 4) < n, "neighbor id out of range");
++      const uint64_t at = packed ? (j / packed) * 4096 + (j % packed) * node : j * slot;
++      std::memcpy(records.data() + at, originals.data() + j * d * 4, d * 4);
++      std::memcpy(records.data() + at + d * 4, a, adjacency);
++    }
++    const uint64_t bytes = packed ? (count + packed - 1) / packed * 4096 : count * slot;
++    out.write(records.data(), bytes);
++    require(bool(out), "write failed");
++    if (first % (batch * 4096) == 0)
++      std::cout << "completed_nodes=" << first + count << "/" << n << std::endl;
++  }
++  out.close();
++  require(bool(out), "close failed");
++  std::cout << "bytes=" << fs::file_size(output) << " nnodes_per_sector=" << packed << " max_node_len=" << node
++            << std::endl;
++} catch (const std::exception &e) {
++  std::cerr << e.what() << std::endl;
++  return 1;
++}

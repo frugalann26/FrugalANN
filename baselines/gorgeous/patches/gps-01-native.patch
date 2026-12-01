@@ -1,0 +1,43 @@
+--- a/src/gorgeous/deco_index.cpp
++++ b/src/gorgeous/deco_index.cpp
+@@ -85,7 +85,7 @@
+       DataScratch<T> scratch;
+       diskann::alloc_aligned((void **) &scratch.sector_scratch,
+                               (_u64) MAX_N_SECTOR_READS * (_u64) GR_SECTOR_LEN,
+-                              GR_SECTOR_LEN);
++                              4096);
+       diskann::alloc_aligned(
+           (void **) &scratch.aligned_pq_coord_scratch,
+           (_u64) MAX_GRAPH_DEGREE * (_u64) MAX_PQ_CHUNKS * sizeof(_u8), 256);
+--- a/tests/search_disk_index.cpp
++++ b/tests/search_disk_index.cpp
+@@ -4,6 +4,8 @@
+ #include <atomic>
+ #include <cstring>
+ #include <iomanip>
++#include <fstream>
++#include <stdexcept>
+ #include <omp.h>
+ #include <pq_flash_index.h>
+ #include <set>
+@@ -341,6 +343,20 @@
+       diskann::cout << std::setw(10) << recall << std::endl;
+     } else
+       diskann::cout << std::endl;
++    const char* stats_path = std::getenv("FRUGALANN_STATS_FILE");
++    if (stats_path && *stats_path) {
++      if (Lvec.size() != 1)
++        throw std::runtime_error("FRUGALANN_STATS_FILE needs one L");
++      std::ofstream diag(stats_path);
++      if (!diag)
++        throw std::runtime_error("Cannot open the stats output");
++      diag << "query_id,graph_requests,original_requests,latency_us\n";
++      for (size_t q = 0; q < query_num; ++q)
++        diag << q << ',' << stats[q].n_ios << ',' << stats[q].n_emb_ios << ','
++             << stats[q].total_us << '\n';
++      if (!diag)
++        throw std::runtime_error("Writing the stats failed");
++    }
+     delete[] stats;
+   }
+ 

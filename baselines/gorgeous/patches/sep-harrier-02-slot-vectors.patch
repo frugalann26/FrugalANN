@@ -1,0 +1,77 @@
+--- /dev/null
++++ b/tools/slot_vectors.cpp
+@@ -0,0 +1,74 @@
++#include <algorithm>
++#include <cerrno>
++#include <cstdint>
++#include <cstring>
++#include <fcntl.h>
++#include <iostream>
++#include <stdexcept>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++  void need(bool ok, const char *why) {
++    if (!ok)
++      throw std::runtime_error(why);
++  }
++  void read_all(int fd, char *p, uint64_t n, uint64_t off) {
++    while (n > 0) {
++      const ssize_t r = ::pread(fd, p, n, off_t(off));
++      if (r < 0 && errno == EINTR)
++        continue;
++      need(r > 0, "read failed");
++      p += r;
++      n -= uint64_t(r);
++      off += uint64_t(r);
++    }
++  }
++  void write_all(int fd, const char *p, uint64_t n) {
++    while (n > 0) {
++      const ssize_t r = ::write(fd, p, n);
++      if (r < 0 && errno == EINTR)
++        continue;
++      need(r > 0, "write failed");
++      p += r;
++      n -= uint64_t(r);
++    }
++  }
++}  // namespace
++
++int main(int argc, char **argv) try {
++  need(argc == 3, "usage: slot_vectors FLAT_VECTORS OUTPUT");
++  constexpr uint64_t page = 4096, batch = 256;
++  const int          in = ::open(argv[1], O_RDONLY);
++  need(in >= 0, "cannot open the flat vectors");
++  struct stat st {};
++  need(::fstat(in, &st) == 0, "fstat failed");
++  std::vector<char> header(page);
++  read_all(in, header.data(), page, 0);
++  uint64_t n = 0, d = 0;
++  std::memcpy(&n, header.data() + 8, 8);
++  std::memcpy(&d, header.data() + 16, 8);
++  const uint64_t row = 4 * d, slot = (row + page - 1) / page * page;
++  need(n > 0 && d > 0 && uint64_t(st.st_size) == page + n * row,
++       "input is not a 4096-byte header and N rows of D floats");
++  const int out = ::open(argv[2], O_CREAT | O_EXCL | O_WRONLY, 0644);
++  need(out >= 0, "cannot create the output");
++  write_all(out, header.data(), page);
++  std::vector<char> rows(batch * row), slots(batch * slot, 0);
++  for (uint64_t first = 0; first < n; first += batch) {
++    const uint64_t k = std::min(batch, n - first);
++    read_all(in, rows.data(), k * row, page + first * row);
++    for (uint64_t i = 0; i < k; ++i)
++      std::memcpy(slots.data() + i * slot, rows.data() + i * row, row);
++    write_all(out, slots.data(), k * slot);
++  }
++  need(::fsync(out) == 0 && ::close(out) == 0 && ::close(in) == 0,
++       "fsync or close failed");
++  std::cout << "SLOT_VECTORS rows=" << n << " dim=" << d << " slot=" << slot
++            << " bytes=" << page + n * slot << std::endl;
++  return 0;
++} catch (const std::exception &e) {
++  std::cerr << "slot_vectors: " << e.what() << std::endl;
++  return 1;
++}

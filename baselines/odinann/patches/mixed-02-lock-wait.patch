@@ -1,0 +1,201 @@
+--- /dev/null
++++ b/include/utils/lock_wait.h
+@@ -0,0 +1,134 @@
++#pragma once
++#ifdef PIPEANN_LOCK_WAIT
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <fstream>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++#include <unistd.h>
++
++namespace pipeann {
++  namespace lockwait {
++    enum Part : int { QBUF, ALLOC, PAGE, VEC, IDX, COLD_PAGE, N_PARTS };
++    inline const char *const kParts[N_PARTS] = {"qbuf", "alloc", "page", "vec", "idx", "cold_page"};
++    constexpr int kBuckets = 40;
++
++    inline uint64_t now_ns() {
++      return uint64_t(
++          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
++              .count());
++    }
++    inline int bucket(uint64_t v) {
++      if (v == 0)
++        return 0;
++      const int b = 64 - __builtin_clzll(v);
++      return b < kBuckets ? b : kBuckets - 1;
++    }
++
++    struct Thread {
++      uint64_t t0 = 0;
++      uint64_t part[N_PARTS] = {};
++      bool active = false;
++    };
++    inline thread_local Thread tl;
++
++    struct Totals {
++      std::atomic<uint64_t> inserts{0};
++      std::atomic<uint64_t> ns[N_PARTS] = {};
++      std::atomic<uint64_t> max_ns[N_PARTS] = {};
++      std::atomic<uint64_t> max_lock{0};
++      std::atomic<uint64_t> hist_lock[kBuckets] = {};
++      std::atomic<uint64_t> hist_page[kBuckets] = {};
++    };
++    inline Totals g;
++    inline std::atomic<uint64_t> g_steps{0};
++
++    inline void atomic_max(std::atomic<uint64_t> &a, uint64_t v) {
++      uint64_t cur = a.load(std::memory_order_relaxed);
++      while (v > cur && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
++      }
++    }
++    inline void begin() {
++      tl = Thread{};
++      tl.active = true;
++    }
++    inline void start() {
++      tl.t0 = now_ns();
++    }
++    inline void stop(Part p) {
++      tl.part[p] += now_ns() - tl.t0;
++    }
++    inline void end() {
++      if (!tl.active)
++        return;
++      const uint64_t lock = tl.part[PAGE] + tl.part[VEC] + tl.part[IDX] + tl.part[COLD_PAGE];
++      for (int p = 0; p < N_PARTS; ++p) {
++        if (tl.part[p])
++          g.ns[p].fetch_add(tl.part[p], std::memory_order_relaxed);
++        atomic_max(g.max_ns[p], tl.part[p]);
++      }
++      atomic_max(g.max_lock, lock);
++      g.hist_lock[bucket(lock)].fetch_add(1, std::memory_order_relaxed);
++      g.hist_page[bucket(tl.part[PAGE])].fetch_add(1, std::memory_order_relaxed);
++      g.inserts.fetch_add(1, std::memory_order_relaxed);
++      tl.active = false;
++    }
++
++    inline void append_step(const std::string &dir, uint64_t rows) {
++      const uint64_t step = g_steps.fetch_add(1) + 1;
++      const std::string path = dir + "/lockwait.tsv";
++      const bool fresh = ::access(path.c_str(), F_OK) != 0;
++      std::ofstream t(path, std::ios::app);
++      if (fresh) {
++        t << "step\trows\tinserts";
++        for (int p = 0; p < N_PARTS; ++p)
++          t << '\t' << kParts[p] << "_ns";
++        t << "\tlock_ns";
++        for (int p = 0; p < N_PARTS; ++p)
++          t << "\tmax_" << kParts[p] << "_ns";
++        t << "\tmax_lock_ns\thist_lock_log2ns\thist_page_log2ns\n";
++      }
++      const uint64_t inserts = g.inserts.exchange(0);
++      uint64_t ns[N_PARTS], mx[N_PARTS];
++      for (int p = 0; p < N_PARTS; ++p) {
++        ns[p] = g.ns[p].exchange(0);
++        mx[p] = g.max_ns[p].exchange(0);
++      }
++      const uint64_t lock = ns[PAGE] + ns[VEC] + ns[IDX] + ns[COLD_PAGE];
++      const uint64_t max_lock = g.max_lock.exchange(0);
++      t << step << '\t' << rows << '\t' << inserts;
++      for (int p = 0; p < N_PARTS; ++p)
++        t << '\t' << ns[p];
++      t << '\t' << lock;
++      for (int p = 0; p < N_PARTS; ++p)
++        t << '\t' << mx[p];
++      t << '\t' << max_lock << '\t';
++      for (int b = 0; b < kBuckets; ++b)
++        t << (b ? "," : "") << g.hist_lock[b].exchange(0);
++      t << '\t';
++      for (int b = 0; b < kBuckets; ++b)
++        t << (b ? "," : "") << g.hist_page[b].exchange(0);
++      t << '\n';
++      t.flush();
++      if (!t.good())
++        throw std::runtime_error("write " + path);
++      std::cout << "LOCK_WAIT_STEP step=" << step << " rows=" << rows << " inserts=" << inserts
++                << " lock_ms_per_insert=" << (inserts ? double(lock) / 1e6 / double(inserts) : 0.0)
++                << " page_ms_per_insert=" << (inserts ? double(ns[PAGE]) / 1e6 / double(inserts) : 0.0)
++                << " max_lock_ms=" << double(max_lock) / 1e6 << std::endl;
++    }
++  }  // namespace lockwait
++}  // namespace pipeann
++
++#define PIPEANN_LW_BEGIN() ::pipeann::lockwait::begin()
++#define PIPEANN_LW_START() ::pipeann::lockwait::start()
++#define PIPEANN_LW_STOP(part) ::pipeann::lockwait::stop(::pipeann::lockwait::part)
++#define PIPEANN_LW_END() ::pipeann::lockwait::end()
++#else
++#define PIPEANN_LW_BEGIN() ((void) 0)
++#define PIPEANN_LW_START() ((void) 0)
++#define PIPEANN_LW_STOP(part) ((void) 0)
++#define PIPEANN_LW_END() ((void) 0)
++#endif
+--- a/src/update/direct_insert.cpp
++++ b/src/update/direct_insert.cpp
+@@ -1,6 +1,7 @@
+ #include "aligned_file_reader.h"
+ #include "utils/libcuckoo/cuckoohash_map.hh"
+ #include "ssd_index.h"
++#include "utils/lock_wait.h"
+ #include <malloc.h>
+ #include <algorithm>
+ #include <random>
+@@ -27,9 +28,12 @@
+ 
+   template<typename T, typename TagT>
+   int SSDIndex<T, TagT>::insert_in_place(const T *point1, const TagT &tag, const Attributes *attrs) {
++    PIPEANN_LW_BEGIN();
++    PIPEANN_LW_START();
+     QueryBuffer *read_data = this->pop_query_buf(point1);
+     T *point = read_data->aligned_query<T>();  // normalized point for cosine.
+     void *ctx = reader->get_ctx(); // initialize ctx here, avoid SQ polling for insert.
++    PIPEANN_LW_STOP(QBUF);
+ 
+     uint32_t target_id = cur_id++;
+ 
+@@ -81,7 +85,9 @@
+     cur_loc++;  // for target ID, atomic update.
+     set_loc2id(target_id, target_id);
+ #else
++    PIPEANN_LW_START();
+     std::vector<uint64_t> locs = this->alloc_loc(new_nhood.size() + 1, insert_ctx.hint_pages, pages_need_to_read);
++    PIPEANN_LW_STOP(ALLOC);
+ #endif
+ 
+     std::set<uint64_t> pages_to_rmw_set;
+@@ -94,8 +100,12 @@
+       pages_to_rmw.push_back(IORequest(page_no * SECTOR_LEN, io_size, nullptr, 0, 0));
+     }
+     // lock the target and the neighbor ids (ensure that sector_no does not change).
++    PIPEANN_LW_START();
+     auto pages_locked = pipeann::lockReqs(this->page_lock_table, pages_to_rmw);
++    PIPEANN_LW_STOP(PAGE);
++    PIPEANN_LW_START();
+     lock_vec(vec_lock_table, target_id, new_nhood);
++    PIPEANN_LW_STOP(VEC);
+ 
+     // re-read the candidate pages (mostly in the cache).
+     std::unordered_map<uint32_t, char *> page_buf_map;
+@@ -220,7 +230,9 @@
+     // update locs
+     // no concurrency issue for target_id (as it can be only inserted).
+     set_id2loc(target_id, locs[new_nhood.size()]);
++    PIPEANN_LW_START();
+     auto locked = lock_idx(idx_lock_table, target_id, new_nhood);
++    PIPEANN_LW_STOP(IDX);
+     std::vector<uint64_t> orig_locs;
+     for (uint32_t i = 0; i < new_nhood.size(); ++i) {
+       orig_locs.emplace_back(id2loc(new_nhood[i]));
+@@ -260,6 +272,7 @@
+     reader->deref(&insert_ctx.page_ref);
+     this->push_query_buf(read_data);
+ #endif
++    PIPEANN_LW_END();
+     return target_id;
+   }
+ 

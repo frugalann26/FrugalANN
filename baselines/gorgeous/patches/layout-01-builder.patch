@@ -1,0 +1,243 @@
+--- /dev/null
++++ b/tools/layout_builder.cpp
+@@ -0,0 +1,240 @@
++#include <algorithm>
++#include <cerrno>
++#include <cstdint>
++#include <cstring>
++#include <fcntl.h>
++#include <fstream>
++#include <iostream>
++#include <limits>
++#include <map>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <vector>
++#include <omp.h>
++
++static void checked(bool ok, const std::string& message) {
++  if (!ok)
++    throw std::runtime_error(message);
++}
++static uint16_t u16(const char* p) {
++  uint16_t v;
++  std::memcpy(&v, p, 2);
++  return v;
++}
++static uint32_t u32(const char* p) {
++  uint32_t v;
++  std::memcpy(&v, p, 4);
++  return v;
++}
++static uint64_t u64(const char* p) {
++  uint64_t v;
++  std::memcpy(&v, p, 8);
++  return v;
++}
++static void put32(char* p, uint32_t value) {
++  std::memcpy(p, &value, 4);
++}
++static void put64(char* p, uint64_t value) {
++  std::memcpy(p, &value, 8);
++}
++static void write_all(int fd, const char* p, size_t length) {
++  while (length) {
++    ssize_t n = ::write(fd, p, length);
++    if (n < 0 && errno == EINTR)
++      continue;
++    checked(n > 0, "write failed: " + std::string(std::strerror(errno)));
++    p += n;
++    length -= n;
++  }
++}
++static void read_all(int fd, char* p, size_t length, uint64_t offset) {
++  while (length) {
++    ssize_t n = ::pread(fd, p, length, offset);
++    if (n < 0 && errno == EINTR)
++      continue;
++    checked(n > 0, "short read");
++    p += n;
++    offset += n;
++    length -= n;
++  }
++}
++static std::string quote(const std::string& in) {
++  std::string out = "\"";
++  for (unsigned char c : in) {
++    if (c == '\\' || c == '"')
++      out += '\\';
++    out += c;
++  }
++  return out + '"';
++}
++
++int main(int argc, char** argv) try {
++  std::map<std::string, std::string> args;
++  for (int i = 1; i < argc; i += 2) {
++    checked(i + 1 < argc, "expected --name value pairs");
++    checked(args.emplace(argv[i], argv[i + 1]).second, "duplicate option");
++  }
++  auto number = [&](const std::string& key, uint64_t fallback) {
++    return args.count(key) ? std::stoull(args.at(key)) : fallback;
++  };
++  const auto graph_file = args.at("--graph");
++  const auto vectors_file = args.at("--vectors");
++  const auto prefix = args.at("--output");
++  const bool sep = args.at("--mode") == "sep";
++  checked(sep || args.at("--mode") == "gps", "mode must be gps or sep");
++  const uint64_t block = number("--graph-block-bytes", sep ? 4096 : 20480);
++  const uint64_t vector_header = number("--vector-header-bytes", 4096);
++  checked(block >= 4096 && block % 4096 == 0,
++          "graph block must be 4096-aligned");
++  omp_set_num_threads(number("--threads", 8));
++  int graph_fd = ::open(graph_file.c_str(), O_RDONLY);
++  int vectors_fd = ::open(vectors_file.c_str(), O_RDONLY);
++  checked(graph_fd >= 0 && vectors_fd >= 0, "cannot open input");
++  struct stat graph_stat {};
++  struct stat vector_stat {};
++  checked(::fstat(graph_fd, &graph_stat) == 0 &&
++              ::fstat(vectors_fd, &vector_stat) == 0,
++          "fstat failed");
++  std::vector<char> header(4096, 0);
++  read_all(graph_fd, header.data(), header.size(), 0);
++  const uint32_t rows = u32(header.data());
++  checked(rows >= 11 && rows <= 13 && u32(header.data() + 4) == 1,
++          "not a PipeANN graph header");
++  const uint64_t n = u64(header.data() + 8), d = u64(header.data() + 16);
++  const uint64_t entry = u64(header.data() + 24),
++                 record = u64(header.data() + 32);
++  const uint64_t per_page = u64(header.data() + 40),
++                 r = u64(header.data() + 64);
++  checked(n == number("--expected-n", n) && d == number("--expected-d", 4096) &&
++              r == number("--expected-r", 192),
++          "unexpected N/D/R");
++  checked(n > 0 && n <= std::numeric_limits<uint32_t>::max() && entry < n,
++          "bad graph header");
++  checked(record == 4 * (r + 1) && per_page == 4096 / record && per_page > 0,
++          "unexpected record size");
++  checked(u64(header.data() + 56) == 0 && u64(header.data() + 72) == 0 &&
++              u64(header.data() + 80) == 1 && u64(header.data() + 88) == d &&
++              (rows < 12 || u64(header.data() + 96) == 0) &&
++              (rows < 13 || u64(header.data() + 104) == 0),
++          "unsupported graph header");
++  checked(uint64_t(graph_stat.st_size) ==
++              4096 + ((n + per_page - 1) / per_page) * 4096,
++          "graph size mismatch");
++  const uint64_t vector_bytes = d * sizeof(float);
++  checked(vector_bytes % 4 == 0 && vector_header % 4096 == 0,
++          "bad --vector-header-bytes");
++  checked(uint64_t(vector_stat.st_size) == vector_header + n * vector_bytes,
++          "vector file size mismatch");
++  const uint64_t embedding = sep ? 0 : vector_bytes;
++  checked(block > embedding + 4, "graph block too small");
++  const uint64_t capacity = (block - embedding - 4) / (record + 4);
++  checked(capacity >= 1 && capacity <= r + 1, "bad replica capacity");
++  for (const auto& suffix :
++       {"_graph_rep.index", "_disk.index", "_partition.bin", ".layout.json"}) {
++    checked(::access((prefix + suffix).c_str(), F_OK) != 0,
++            "output exists: " + prefix + suffix);
++  }
++  const char* graph = static_cast<const char*>(
++      ::mmap(nullptr, graph_stat.st_size, PROT_READ, MAP_SHARED, graph_fd, 0));
++  checked(graph != MAP_FAILED, "mmap failed");
++  auto source_record = [&](uint64_t id) {
++    return graph + 4096 + (id / per_page) * 4096 + (id % per_page) * record;
++  };
++  for (uint64_t id = 0; id < n; ++id) {
++    const char*    src = source_record(id);
++    const uint16_t degree = u16(src);
++    checked(degree <= r && u16(src + 2) == 0, "bad degree");
++    for (uint16_t j = 0; j < degree; ++j)
++      checked(u32(src + 4 + 4 * j) < n, "neighbor ID out of range");
++  }
++  int out = ::open((prefix + "_graph_rep.index.partial").c_str(),
++                   O_WRONLY | O_CREAT | O_EXCL, 0644);
++  checked(out >= 0, "cannot create output");
++  std::vector<char> output_header(block, 0);
++  put32(output_header.data(), 9);
++  put32(output_header.data() + 4, 1);
++  uint64_t fields[] = {n, d, entry, vector_bytes + record, 1,
++                       0, 0, 0,     (n + 1) * block};
++  std::memcpy(output_header.data() + 8, fields, sizeof(fields));
++  write_all(out, output_header.data(), block);
++  const uint64_t    batch = std::max<uint64_t>(1, (64ULL << 20) / block);
++  std::vector<char> bytes(batch * block),
++      originals(sep ? 0 : batch * vector_bytes);
++  for (uint64_t first = 0; first < n; first += batch) {
++    const uint64_t count = std::min(batch, n - first);
++    std::fill(bytes.begin(), bytes.begin() + count * block, 0);
++    if (!sep)
++      read_all(vectors_fd, originals.data(), count * vector_bytes,
++               vector_header + first * vector_bytes);
++#pragma omp parallel for schedule(static)
++    for (uint64_t local = 0; local < count; ++local) {
++      const uint32_t        id = first + local;
++      std::vector<uint32_t> layout{id}, candidates;
++      for (size_t i = 0; i < layout.size() && layout.size() < capacity; ++i) {
++        const char* src = source_record(layout[i]);
++        for (uint16_t j = 0; j < u16(src); ++j)
++          candidates.push_back(u32(src + 4 + 4 * j));
++        auto rng = std::default_random_engine{};
++        std::shuffle(candidates.begin(), candidates.end(), rng);
++        for (uint32_t candidate : candidates) {
++          if (layout.size() == capacity)
++            break;
++          layout.push_back(candidate);
++        }
++      }
++      char* dst = bytes.data() + local * block;
++      if (!sep)
++        std::memcpy(dst, originals.data() + local * vector_bytes, vector_bytes);
++      put32(dst + embedding, layout.size());
++      for (size_t j = 0; j < layout.size(); ++j) {
++        put32(dst + embedding + 4 + 4 * j, layout[j]);
++        char* adjacency = dst + embedding + 4 * (1 + capacity) + j * record;
++        const char*    src = source_record(layout[j]);
++        const uint16_t degree = u16(src);
++        put32(adjacency, degree);
++        std::memcpy(adjacency + 4, src + 4, degree * 4);
++      }
++    }
++    write_all(out, bytes.data(), count * block);
++    if (first / 1000000 != (first + count) / 1000000 || first + count == n)
++      std::cout << "completed_nodes=" << first + count << "/" << n << std::endl;
++  }
++  checked(::fsync(out) == 0 && ::close(out) == 0, "fsync/close failed");
++  checked(::rename((prefix + "_graph_rep.index.partial").c_str(),
++                   (prefix + "_graph_rep.index").c_str()) == 0,
++          "rename failed");
++  std::ofstream meta(prefix + "_disk.index", std::ios::binary);
++  meta.write(output_header.data(), 4096);
++  meta.close();
++  checked(bool(meta), "metadata write failed");
++  std::ofstream part(prefix + "_partition.bin", std::ios::binary);
++  uint64_t      geometry[] = {capacity, n, n};
++  part.write(reinterpret_cast<const char*>(geometry), sizeof(geometry));
++  part.close();
++  checked(bool(part), "partition write failed");
++  std::ofstream manifest(prefix + ".layout.json");
++  manifest
++      << "{\n  \"mode\": " << quote(sep ? "sep" : "gps")
++      << ",\n  \"source_graph\": " << quote(graph_file)
++      << ",\n  \"source_vectors\": " << quote(vectors_file)
++      << ",\n  \"n\": " << n << ",\n  \"d\": " << d << ",\n  \"r\": " << r
++      << ",\n  \"replicated_block_bytes\": " << block
++      << ",\n  \"adjacency_capacity\": " << capacity
++      << ",\n  \"vector_header_bytes\": " << vector_header
++      << ",\n  \"vector_stride_bytes\": " << vector_bytes
++      << ",\n  \"graph_file_bytes\": " << (n + 1) * block
++      << ",\n  \"replica_order\": \"light_graph_replicated_partition\"\n}\n";
++  manifest.close();
++  checked(bool(manifest), "manifest write failed");
++  ::munmap(const_cast<char*>(graph), graph_stat.st_size);
++  ::close(graph_fd);
++  ::close(vectors_fd);
++  return 0;
++} catch (const std::exception& error) {
++  std::cerr << "layout_builder: " << error.what() << std::endl;
++  return 1;
++}

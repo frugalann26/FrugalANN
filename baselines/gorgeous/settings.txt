@@ -1,0 +1,50 @@
+GPS and Sep: run settings of the measurements in the paper (query-only workload)
+Variants: gps and sep (Qwen3), gps-io and sep-io (read counts), sep-harrier (Sep on Harrier; GPS on Harrier is gps),
+sep-trace (the candidate lists of the reranking analysis)
+
+Indexes (written once from the shared graph and vectors)
+
+  bin/layout_builder --graph GRAPH_disk.index --vectors VECTORS_vec.index --output PREFIX --mode MODE \
+    --graph-block-bytes BLOCK --expected-n N --expected-d D --expected-r 192 --threads 16
+  bin/compact_graph_builder GRAPH_disk.index PREFIX N D NODES   (the in-memory graph PREFIX_disk_graph.index)
+  bin/slot_vectors VECTORS_vec.index PREFIX_vectors.index   (sep-harrier: raw vectors in 24 KiB slots)
+
+  N D           100000000 4096 (Qwen3); 10000000 5376 (Harrier)
+  MODE BLOCK    gps 20480 on Qwen3 and gps 24576 on Harrier; sep 4096 on both
+  NODES         5, except 3 for GPS on Harrier (the layout's capacity); on Qwen3 Sep uses GPS's in-memory graph
+  Sep's raw vectors stay in their own file: a 4 KiB header, then one FP32 vector per row (Qwen3) or per slot
+  (Harrier)
+
+Search
+
+  OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 FRUGALANN_STATS_FILE=OUT_DIR/per-query.csv \
+  numactl --physcpubind=CPUS --interleave=NODES bin/search_disk_index --data_type float --dist_fn l2 \
+    --index_path_prefix PREFIX --pq_path_prefix PQ_PREFIX --query_file QUERIES --gt_file null \
+    --result_path OUT_DIR/result -K 10 -L L -T T -W 8 --mem_L 0 --deco_impl 1 --use_graph_rep_index 1 \
+    --use_page_search 1 --disk_file_path PREFIX_disk.index --disk_graph_prefix PREFIX \
+    --graph_rep_index_prefix PREFIX --sector_len SECTOR --mem_graph_use_ratio RATIO --mem_emb_use_ratio 0 \
+    --emb_search_ratio 0.5 --pq_ratio 0.9
+
+  Sep adds FRUGALANN_SEP_VECTOR_FILE=VECTORS FRUGALANN_SEP_VECTOR_HEADER_BYTES=4096 to the environment.
+
+  PQ_PREFIX     PQ_PREFIX_pq_compressed.bin and PQ_PREFIX_pq_pivots.bin (routing PQ, 256 bytes per vector)
+  QUERIES       10,000 held-out queries (fbin), each searched once per process
+  L             at Recall@10 0.90 on Qwen3: 110 (GPS), 170 (Sep, 85 raw vectors reranked); the recall sweeps vary L
+  T             query workers: 8, 16, 32, 64, 128
+  CPUS NODES    the first T of 0-31, 64-95, 32-63, 96-127; NODES 0,1 up to 64 workers, else 0,1,2,3
+  -W 8          beam width of the authors' benchmark script
+  SECTOR        the replicated block of GPS (20480 on Qwen3, 24576 on Harrier); 4096 for Sep
+  RATIO         --mem_graph_use_ratio, the graph cache: 0.089 (GPS) and 0.092 (Sep) on both datasets; on Qwen3 they
+                fill the 32 GiB budget
+  --emb_search_ratio 0.5    reranks the top half of the PQ-ordered candidate list; the GPS paper's default (the
+                authors' script uses 0.4)
+  VECTORS       VECTORS_vec.index on Qwen3 (16 KiB rows); PREFIX_vectors.index on Harrier (24 KiB slots)
+  FRUGALANN_STATS_FILE (optional) writes per-query read counts and latency after the timed search, for one L
+  before each process: sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory
+  above 64 workers: fs.aio-max-nr at least 1,024 per worker
+
+Reranking analysis (sep-trace)
+
+  FRUGALANN_POOL_FILE=OUT_DIR/pool.bin and --emb_search_ratio 1.0 at 64 workers, L 90 to 200 in steps of 2, one
+  process per L. Each query's PQ-ordered candidate list is written to pool.bin before reranking, and the analysis
+  computes the Recall@10 of reranking the first half of each list (at least ten candidates) or all of it.

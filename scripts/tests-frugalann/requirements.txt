@@ -1,0 +1,4 @@
+# run scripts, summarizers, accuracy.py, plotting/ and index.py dims (Python 3.10 or newer)
+numpy
+pandas
+matplotlib

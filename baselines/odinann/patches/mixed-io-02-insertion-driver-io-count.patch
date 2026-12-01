@@ -1,0 +1,85 @@
+--- a/pipeann_growth.cpp
++++ b/pipeann_growth.cpp
+@@ -169,20 +169,25 @@
+              "--eval-threads"});
+     const std::string out = a.req("--output");
+     need(!std::filesystem::exists(out), "output must be new");
++    PIPEANN_IOC_LOG(io_log, out);
+     const uint32_t threads = uint32_t(a.u("--eval-threads", 8)), L = uint32_t(std::stoul(a.req("--search-L"))),
+                    W = uint32_t(a.u("--search-W", 32));
+     pipeann::IndexBuildParameters params;
+     params.max_nthreads = 2 * threads + 4;
+     Engine e(a.req("--index"), false, params);
++    PIPEANN_IOC_ROW(io_log, "load", 0, ::pipeann::ioc::Snap());
+     const Queries q = load_fbin(a.req("--queries"));
+     need(q.dim == e.index->meta_.data_dim, "query dim");
+     auto pool = make_search_pool(e, threads);
++    PIPEANN_IOC_OPEN(io_e);
+     eval_dump(e, *pool, q, query_rows(q, a), L, W, out);
++    PIPEANN_IOC_ROW(io_log, "eval", 0, io_e);
+     std::ostringstream s;
+     s << "{\"system\":\"" << SYSTEM << "\",\"profile\":\"" << (kUpdateProfile ? "update" : "search-only")
+       << "\",\"host\":\"" << host() << "\",\"compiler\":\"" << __VERSION__
+       << "\",\"npoints\":" << e.index->meta_.npoints << "}\n";
+     write_text(out + "/run.json", s.str());
++    PIPEANN_IOC_CLOSE(io_log);
+     pool.reset();
+     return 0;
+   }
+@@ -197,6 +202,7 @@
+     const std::string out = a.req("--output");
+     need(!std::filesystem::exists(out), "output must be new");
+     std::filesystem::create_directories(out);
++    PIPEANN_IOC_LOG(io_log, out);
+     const uint64_t n = a.u("--insert-count", 0), begin = a.u("--insert-begin-row", 0), step = a.u("--step", 1000000),
+                    every = a.u("--checkpoint-every", 1);
+     const uint32_t ins = uint32_t(a.u("--insert-threads", 10)), srch = uint32_t(a.u("--search-threads", 32)),
+@@ -252,7 +258,10 @@
+       eval_dump(e, eval_pool, q, rows, L, W, out + "/checkpoints/" + std::to_string(k));
+       sampler.sample();
+     };
++    PIPEANN_IOC_ROW(io_log, "load", 0, ::pipeann::ioc::Snap());
++    PIPEANN_IOC_OPEN(io_e0);
+     checkpoint(0);
++    PIPEANN_IOC_ROW(io_log, "eval", 0, io_e0);
+     const std::function<gc::SearchOut(uint32_t, uint32_t)> search = [&](uint32_t, uint32_t row) {
+       const Result r = search_one(e, q.v.data() + size_t(row) * q.dim, L, W);
+       gc::SearchOut o;
+@@ -271,6 +280,7 @@
+       const uint64_t r0 = begin + s * step, r1 = std::min(begin + n, r0 + step);
+       const gc::DiskCounters d_a = gc::disk_counters(device);
+       const gc::ProcIo p_a = gc::proc_io();
++      PIPEANN_IOC_OPEN(io_a);
+       std::atomic<bool> stop{false};
+       std::vector<gc::Window> windows;
+       std::string search_error;
+@@ -296,9 +306,11 @@
+       searcher.join();
+       need(insert_error.empty(), insert_error);
+       need(search_error.empty(), "search windows: " + search_error);
++      PIPEANN_IOC_DRAIN();
+       const double settle_ms = gc::settle(device, 2000, settle_max);
+       const gc::DiskCounters d_b = gc::disk_counters(device);
+       const gc::ProcIo p_b = gc::proc_io();
++      PIPEANN_IOC_ROW(io_log, "step", s + 1, io_a);
+       gc::append_inserts(out, recs);
+       gc::append_windows(out, windows);
+       size_t wq = 0;
+@@ -314,14 +326,17 @@
+       std::cout << "GROWTH_STEP " << (s + 1) << "/" << nsteps << " rows=" << (r1 - r0)
+                 << " inserts_per_s=" << double(r1 - r0) / insert_wall << " windows=" << windows.size()
+                 << " count=" << count() << std::endl;
++      PIPEANN_IOC_OPEN(io_e);
+       if ((s + 1) % every == 0 || s + 1 == nsteps)
+         checkpoint(s + 1);
++      PIPEANN_IOC_ROW_IF((s + 1) % every == 0 || s + 1 == nsteps, io_log, "eval", s + 1, io_e);
+     }
+     std::ostringstream s;
+     s << "{\"status\":\"COMPLETE\",\"count\":" << count() << ",\"inserted\":" << n
+       << ",\"insert_wall_s\":" << insert_wall_total << ",\"inserts_per_s\":" << double(n) / insert_wall_total
+       << ",\"wall_s\":" << std::chrono::duration<double>(Clock::now() - t0).count() << "}\n";
+     write_text(out + "/summary.json", s.str());
++    PIPEANN_IOC_CLOSE(io_log);
+     std::cout << "GROWTH_SUMMARY " << s.str();
+     eval_pool_owned.reset();
+     search_pool.reset();

@@ -1,0 +1,26 @@
+--- a/native_pipeann_sweep.cpp
++++ b/native_pipeann_sweep.cpp
+@@ -432,6 +432,7 @@
+           if (warm_ids[j] >= expected_n || !std::isfinite(warm_dists[j]))
+             invalid_warmup.store(true);
+       }
++      PIPEANN_IOC_QOPEN
+ #pragma omp single
+       {
+         phases.emplace_back("after_warmup", snapshot_tasks());
+@@ -455,6 +456,7 @@
+         getrusage(RUSAGE_SELF, &usage_end);
+         phases.emplace_back("after_timed", snapshot_tasks());
+       }
++      PIPEANN_IOC_QCLOSE
+     }
+     if (mode != RingMode::Native || !pin_failed) {
+       const auto *ring = static_cast<const io_uring *>(reader->get_ctx(IORING_SETUP_SQPOLL));
+@@ -567,6 +569,7 @@
+           << ",\n  \"requested_io_count\": " << submitted_requests << ",\n  \"record_request_bytes\": " << read_size
+           << "\n}\n";
+   summary.close();
++  PIPEANN_IOC_QEXPORT(outdir, nq, 0);
+   std::cout << "search done: ring_mode=" << mode_name << " threads=" << threads << " query_count=" << nq
+             << " qps=" << nq / wall_seconds << " strict_recall_fraction=" << strict_recall << " output=" << outdir
+             << '\n';
